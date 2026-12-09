@@ -11,7 +11,7 @@
 | 分钟聚合 | `metrics/YYYY-MM-DD.jsonl` | per-minute × per-peer × **stream** 汇总(`/summary` 用) | ~29MB/天 |
 | **每请求 metrics 明细** | `metrics/details/YYYY-MM-DD.jsonl`(跨天 `→ .parquet`) | 每请求一行,**剥所有正文** | ~400-500B/行,~187MB/天 jsonl / ~25MB parquet |
 
-明细字段(无正文):`ts, request_id, source_addr, uri, method, stream(从 req_body 提取的请求参数,null=未传), status, peer, forwarded_to, backend(归一化真实后端 host:port), mode, session_src, model (the model the response reports; empty without a 2xx response, e.g. openresty's own 429), req_model (top-level `model` of the request body; set even for rejected requests), finish_reason, frt(=first_chunk_t/TTFT), lct, rt, chunk_count, req_bytes, resp_bytes, prompt_tokens, completion_tokens, cached_tokens, total_tokens, reasoning_tokens`。
+明细字段(无正文):`ts, request_id, source_addr, uri, method, stream(从 req_body 提取的请求参数,null=未传), status, peer, forwarded_to, backend(归一化真实后端 host:port), mode, session_src, model (the model the response reports; empty without a 2xx response, e.g. openresty's own 429), req_model (top-level `model` of the request body; set even for rejected requests), finish_reason, frt(=first_chunk_t/TTFT), lct, rt, chunk_count, req_bytes, resp_bytes, prompt_tokens, completion_tokens, cached_tokens, total_tokens, reasoning_tokens, actual_prompt_tokens, actual_cached_tokens` (the last two come from `actual_usage`, which some sglang builds return next to `usage`; present only when the response reported them)。
 **显式不含** `req_body/resp_body/req_headers/resp_meta.reasoning/resp_meta.tool_calls`。
 
 明细当天用 jsonl 热写(append 友好);跨天封口后由 `housekeep`(跨天 + 每 6h)经进程内 DuckDB

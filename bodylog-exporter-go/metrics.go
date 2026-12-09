@@ -37,6 +37,10 @@ type detailRecord struct {
 	CachedTokens     int64   `json:"cached_tokens"`
 	TotalTokens      int64   `json:"total_tokens"`
 	ReasoningTokens  int64   `json:"reasoning_tokens"`
+	// actual_usage's prompt_tokens / prompt_tokens_details.cached_tokens (some sglang builds report a
+	// second count next to usage); absent from the line when the response had none
+	ActualPromptTokens *int64 `json:"actual_prompt_tokens"`
+	ActualCachedTokens *int64 `json:"actual_cached_tokens"`
 }
 
 type metrics struct {
@@ -52,6 +56,8 @@ type metrics struct {
 	promptTok              *prometheus.CounterVec // {backend,model}
 	completionTok          *prometheus.CounterVec
 	cachedTok              *prometheus.CounterVec
+	actualPromptTok        *prometheus.CounterVec
+	actualCachedTok        *prometheus.CounterVec
 	reasoningTok           *prometheus.CounterVec
 	totalTok               *prometheus.CounterVec
 	reqBytes               *prometheus.CounterVec
@@ -145,12 +151,19 @@ func newMetrics(reg *prometheus.Registry) *metrics {
 		promptTok:              ctr("bodylog_prompt_tokens_total", "prompt token 累计", srbm),
 		completionTok:          ctr("bodylog_completion_tokens_total", "completion token 累计", srbm),
 		cachedTok:              ctr("bodylog_cached_tokens_total", "cached token 累计", srbm),
-		reasoningTok:           ctr("bodylog_reasoning_tokens_total", "reasoning token 累计", srbm),
-		totalTok:               ctr("bodylog_total_tokens_total", "total token 累计", srbm),
-		reqBytes:               ctr("bodylog_req_bytes_total", "请求体字节累计", srbm),
-		respBytes:              ctr("bodylog_resp_bytes_total", "响应体字节累计", srbm),
-		finishReason:           ctr("bodylog_finish_reason_total", "按 finish_reason 计数", []string{"service", "route", "backend", "model", "finish_reason"}),
-		rt:                     hist("bodylog_rt_seconds", "总响应时间(秒)", []string{"service", "route", "backend", "model", "stream"}),
+		// usage.prompt_tokens_details.cached_tokens is what clients and billing see; some sglang builds
+		// also send actual_usage with the engine's own count, which can differ. These two are that count's
+		// numerator and denominator, fed by the SAME requests -- only those whose actual_usage reported
+		// both -- so their ratio is the engine-reported cache hit rate even on a route where only some
+		// responses carry actual_usage.
+		actualPromptTok: ctr("bodylog_actual_prompt_tokens_total", "actual_usage prompt tokens (only responses whose actual_usage reports both prompt and cached tokens)", srbm),
+		actualCachedTok: ctr("bodylog_actual_cached_tokens_total", "actual_usage cached tokens (same requests as bodylog_actual_prompt_tokens_total)", srbm),
+		reasoningTok:    ctr("bodylog_reasoning_tokens_total", "reasoning token 累计", srbm),
+		totalTok:        ctr("bodylog_total_tokens_total", "total token 累计", srbm),
+		reqBytes:        ctr("bodylog_req_bytes_total", "请求体字节累计", srbm),
+		respBytes:       ctr("bodylog_resp_bytes_total", "响应体字节累计", srbm),
+		finishReason:    ctr("bodylog_finish_reason_total", "按 finish_reason 计数", []string{"service", "route", "backend", "model", "finish_reason"}),
+		rt:              hist("bodylog_rt_seconds", "总响应时间(秒)", []string{"service", "route", "backend", "model", "stream"}),
 		// prompt_bucket:输入长度分档,用于“某 context 区间的 TTFT 分位数”。见 promptBucket()。
 		ttft: hist("bodylog_ttft_seconds", "首 token 时间/TTFT(秒,仅流式)", srbmp),
 		// 2026-08-26:分母从 rt 改为 rt-frt(扣除 prefill),仅流式 + 下限过滤,与 openresty 引擎
@@ -175,7 +188,7 @@ func newMetrics(reg *prometheus.Registry) *metrics {
 	}
 	reg.MustRegister(
 		m.requests, m.generationRequests, m.generationPrompt, m.generationCompletion, m.generationCached,
-		m.generationMissingUsage, m.generationTTFT, m.generationOverall, m.generationDecode, m.promptTok, m.completionTok, m.cachedTok, m.reasoningTok, m.totalTok,
+		m.generationMissingUsage, m.generationTTFT, m.generationOverall, m.generationDecode, m.promptTok, m.completionTok, m.cachedTok, m.actualPromptTok, m.actualCachedTok, m.reasoningTok, m.totalTok,
 		m.reqBytes, m.respBytes, m.finishReason, m.rt, m.ttft, m.outTokPerSec,
 		m.overallTokPerSec, m.decodeTokPerSec,
 		m.lines, m.offset, m.lastTs, m.recovers,
@@ -292,6 +305,12 @@ func (m *metrics) observe(d detailRecord) {
 	}
 	if d.CachedTokens > 0 {
 		m.cachedTok.WithLabelValues(service, route, backend, model).Add(float64(d.CachedTokens))
+	}
+	if d.ActualPromptTokens != nil && d.ActualCachedTokens != nil && *d.ActualPromptTokens > 0 && *d.ActualCachedTokens >= 0 {
+		m.actualPromptTok.WithLabelValues(service, route, backend, model).Add(float64(*d.ActualPromptTokens))
+		// Add(0) still creates the series, so a route that reports actual_usage with nothing cached
+		// shows 0% instead of no data.
+		m.actualCachedTok.WithLabelValues(service, route, backend, model).Add(float64(*d.ActualCachedTokens))
 	}
 	if d.ReasoningTokens > 0 {
 		m.reasoningTok.WithLabelValues(service, route, backend, model).Add(float64(d.ReasoningTokens))

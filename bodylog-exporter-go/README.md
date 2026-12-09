@@ -59,6 +59,8 @@ exist only in-cluster and degrade to `unknown` on bare metal.
 | `bodylog_prompt_tokens_total` | counter | — | Prompt tokens |
 | `bodylog_completion_tokens_total` | counter | — | Completion tokens |
 | `bodylog_cached_tokens_total` | counter | — | Cached (prefix-hit) tokens |
+| `bodylog_actual_prompt_tokens_total` | counter | — | `actual_usage.prompt_tokens` (some sglang builds return `actual_usage`, the engine's own count, next to `usage`); only responses whose `actual_usage` reports both prompt and cached tokens |
+| `bodylog_actual_cached_tokens_total` | counter | — | `actual_usage.prompt_tokens_details.cached_tokens`, same requests as above, so `rate(actual_cached) / rate(actual_prompt)` is the engine-reported cache hit rate. `bodylog_cached_tokens_total` keeps counting `usage`'s figure (what clients and billing see) |
 | `bodylog_reasoning_tokens_total` | counter | — | Reasoning tokens (reasoning models only) |
 | `bodylog_total_tokens_total` | counter | — | Total tokens |
 | `bodylog_req_bytes_total` | counter | — | Request body bytes |
