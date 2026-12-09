@@ -48,7 +48,8 @@
 -- handler per route). Global fallback: _G.POSTPROCESS_DEFAULT = "<name>". nil in
 -- both = off. Built-in handlers (bottom of this file):
 --   vllm_format        -- normalize vLLM's response quirks (includes dropping actual_usage)
---   strip_actual_usage -- only drop the top-level actual_usage some sglang builds add
+--   strip_actual_usage -- drop the actual_usage some sglang builds add, at both of the
+--                         placements they use: top level, and inside each choice
 
 local M = {}
 
@@ -290,22 +291,45 @@ local function vllm_rewrite_json(payload)
     return enc or payload                            -- fail open on an encode error
 end
 
+local byte = string.byte
+
+-- %s in a Lua pattern: space, \t, \n, \v, \f, \r
+local function is_space(b) return b == 32 or (b >= 9 and b <= 13) end
+
+-- The payload of one SSE line: what follows "data:", without the whitespace around it; nil for
+-- any other line. Same result as line:match("^data:%s*(.-)%s*\r?\n?$"), in one linear scan --
+-- that pattern's lazy capture re-tries the rest of the line at every character, which made it
+-- most of the handler's cost (~7 us of ~8 us on a 216-byte frame).
+local function sse_payload(line)
+    if byte(line, 1) ~= 100 or line:sub(1, 5) ~= "data:" then return nil end   -- 100 = "d"
+    local s, e = 6, #line
+    while s <= e and is_space(byte(line, s)) do s = s + 1 end
+    while e >= s and is_space(byte(line, e)) do e = e - 1 end
+    return line:sub(s, e)
+end
+M.sse_payload = sse_payload   -- exposed for unit tests
+
 -- Rewrite one SSE data frame with rewrite_json. Leave unchanged frames byte-identical.
 local function rewrite_sse_line(line, rewrite_json)
-    local payload = line:match("^data:%s*(.-)%s*\r?\n?$")
+    local payload = sse_payload(line)
     if not payload or payload == "" or payload == "[DONE]" then
         return line                                  -- comment/heartbeat/terminator/non-data
     end
     local rewritten = rewrite_json(payload)
     if rewritten == payload then return line end
-    return "data: " .. rewritten .. (line:match("\r?\n$") or "")
+    local n, tail = #line, ""
+    if byte(line, n) == 10 then tail = (n > 1 and byte(line, n - 1) == 13) and "\r\n" or "\n" end
+    return "data: " .. rewritten .. tail
 end
 
 -- A handler that rewrites OpenAI-style responses one JSON document at a time:
 -- each SSE data frame, or a whole non-stream JSON body (capped and buffered until
 -- eof). rewrite_json(payload) -> payload' returns its input unchanged (the same
 -- string) when there is nothing to do, so untouched frames stay byte-identical.
-local function json_rewrite_handler(rewrite_json)
+-- needle (optional): a plain substring every frame the handler would change contains. A stream
+-- chunk without it is passed on without splitting it into lines -- except a line it ends in the
+-- middle of, which is held back with the next chunk, since the needle may straddle the boundary.
+local function json_rewrite_handler(rewrite_json, needle)
     return {
         buffered = false,
         rewrites_length = true,
@@ -342,6 +366,13 @@ local function json_rewrite_handler(rewrite_json)
             if not ctx.pp_sse then return nil end    -- other media types pass through
             local pending = (ctx.pp_leftover or "") .. (chunk or "")
             ctx.pp_leftover = nil
+            if needle and not pending:find(needle, 1, true) then
+                if eof or byte(pending, -1) == 10 then return pending end
+                local last, p = 0, pending:find("\n", 1, true)
+                while p do last = p; p = pending:find("\n", p + 1, true) end
+                ctx.pp_leftover = pending:sub(last + 1)   -- the partial last line
+                return pending:sub(1, last)
+            end
             local out, pos = {}, 1
             while true do
                 local nl = pending:find("\n", pos, true)
@@ -365,20 +396,47 @@ end
 -- vllm_format: normalize vLLM's SSE frames and complete JSON responses.
 M.register("vllm_format", json_rewrite_handler(vllm_rewrite_json))
 
--- strip_actual_usage: drop the top-level "actual_usage" object some sglang builds add
--- next to "usage" (a second token count that clients and billing should not see; the
--- bodylog still records it, since it runs before post-processing). Nothing else is
--- touched. A plain substring test runs first, so only the frame that carries the
--- field -- the final usage chunk of a stream -- is decoded at all.
+-- strip_actual_usage: drop the "actual_usage" object some sglang builds add next to "usage" (a second
+-- token count that clients and billing should not see). The bodylog still records it: post-processing
+-- runs after bodylog has captured the frame, and the listener reads the field at both placements this
+-- function strips. Nothing else is touched. A plain substring test runs first, so a frame without the
+-- field is not decoded at all -- but note which frames DO carry it: the frame with finish_reason, the
+-- trailing usage frame, and, when the client asks for continuous_usage_stats, every content frame.
 local function strip_actual_usage_json(payload)
     if not payload:find('"actual_usage"', 1, true) then return payload end
     local obj = cjson.decode(payload)
-    if type(obj) ~= "table" or obj.actual_usage == nil then return payload end
-    obj.actual_usage = nil
+    if type(obj) ~= "table" then return payload end
+    local changed = false
+    if obj.actual_usage ~= nil then
+        obj.actual_usage = nil
+        changed = true
+    end
+    -- The field has two independent placements, so covering only the top level let it reach clients.
+    -- Measured on a recent sglang build (2026-11): in a stream the frame carrying finish_reason holds
+    -- the real usage AND actual_usage INSIDE choices[0] with nothing at the top level, and only the
+    -- trailing "choices":[] frame puts them at the top level. On that build the top-level-only version
+    -- matched the needle on the finish frame, paid for a decode, found nothing to remove and passed
+    -- actual_usage straight through. A non-streaming response on the same build carries both at the top
+    -- level only, so neither placement implies the other.
+    local choices = obj.choices
+    if type(choices) == "table" then
+        for _, ch in ipairs(choices) do
+            if type(ch) == "table" and ch.actual_usage ~= nil then
+                ch.actual_usage = nil
+                changed = true
+            end
+        end
+    end
+    -- Re-encoding a payload nothing was removed from would rewrite it for no reason (key order, number
+    -- formatting), so an unchanged body goes back byte-identical -- which is also where the needle
+    -- matching inside some unrelated string lands.
+    if not changed then return payload end
     return cjson.encode(obj) or payload              -- fail open on an encode error
 end
 M.strip_actual_usage_json = strip_actual_usage_json  -- exposed for unit tests
 
-M.register("strip_actual_usage", json_rewrite_handler(strip_actual_usage_json))
+-- The needle assumes the key is written plainly. A backend that escaped it in the JSON (e.g.
+-- "actual\u005fusage") would have the field passed through -- as with post-processing off.
+M.register("strip_actual_usage", json_rewrite_handler(strip_actual_usage_json, '"actual_usage"'))
 
 return M

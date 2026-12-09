@@ -2,7 +2,11 @@ package main
 
 import (
 	"fmt"
+	"log"
+	"net/url"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -15,10 +19,13 @@ type detailRecord struct {
 	Ts               string  `json:"ts"`
 	TsEnd            string  `json:"ts_end"`
 	RequestID        string  `json:"request_id"`
+	URI              string  `json:"uri"`
+	Method           string  `json:"method"`
 	Stream           *bool   `json:"stream"`
 	Status           int64   `json:"status"`
 	Backend          string  `json:"backend"`
 	Model            string  `json:"model"`
+	ReqModel         string  `json:"req_model"` // model the request asked for; set even when openresty rejects it
 	FinishReason     string  `json:"finish_reason"`
 	Frt              float64 `json:"frt"` // ≈TTFT,秒
 	Lct              float64 `json:"lct"` // last chunk time,秒
@@ -28,29 +35,39 @@ type detailRecord struct {
 	PromptTokens     int64   `json:"prompt_tokens"`
 	CompletionTokens int64   `json:"completion_tokens"`
 	CachedTokens     int64   `json:"cached_tokens"`
-	// actual_usage's cached_tokens (some sglang builds report a second count next to usage);
-	// absent from the line when the response had none
+	TotalTokens      int64   `json:"total_tokens"`
+	ReasoningTokens  int64   `json:"reasoning_tokens"`
+	// actual_usage's prompt_tokens / prompt_tokens_details.cached_tokens (some sglang builds report a
+	// second count next to usage); absent from the line when the response had none
+	ActualPromptTokens *int64 `json:"actual_prompt_tokens"`
 	ActualCachedTokens *int64 `json:"actual_cached_tokens"`
-	TotalTokens        int64  `json:"total_tokens"`
-	ReasoningTokens    int64  `json:"reasoning_tokens"`
 }
 
 type metrics struct {
-	requests         *prometheus.CounterVec // {backend,model,status_class,stream}
-	promptTok        *prometheus.CounterVec // {backend,model}
-	completionTok    *prometheus.CounterVec
-	cachedTok        *prometheus.CounterVec
-	actualCachedTok  *prometheus.CounterVec
-	reasoningTok     *prometheus.CounterVec
-	totalTok         *prometheus.CounterVec
-	reqBytes         *prometheus.CounterVec
-	respBytes        *prometheus.CounterVec
-	finishReason     *prometheus.CounterVec // {backend,model,finish_reason}
-	rt               *prometheus.HistogramVec
-	ttft             *prometheus.HistogramVec
-	outTokPerSec     *prometheus.HistogramVec
-	overallTokPerSec *prometheus.HistogramVec
-	decodeTokPerSec  *prometheus.HistogramVec
+	generationRequests     *prometheus.CounterVec
+	generationPrompt       *prometheus.CounterVec
+	generationCompletion   *prometheus.CounterVec
+	generationCached       *prometheus.CounterVec
+	generationMissingUsage *prometheus.CounterVec
+	generationTTFT         *prometheus.HistogramVec
+	generationOverall      *prometheus.HistogramVec
+	generationDecode       *prometheus.HistogramVec
+	requests               *prometheus.CounterVec // {backend,model,status_class,stream}
+	promptTok              *prometheus.CounterVec // {backend,model}
+	completionTok          *prometheus.CounterVec
+	cachedTok              *prometheus.CounterVec
+	actualPromptTok        *prometheus.CounterVec
+	actualCachedTok        *prometheus.CounterVec
+	reasoningTok           *prometheus.CounterVec
+	totalTok               *prometheus.CounterVec
+	reqBytes               *prometheus.CounterVec
+	respBytes              *prometheus.CounterVec
+	finishReason           *prometheus.CounterVec // {backend,model,finish_reason}
+	rt                     *prometheus.HistogramVec
+	ttft                   *prometheus.HistogramVec
+	outTokPerSec           *prometheus.HistogramVec
+	overallTokPerSec       *prometheus.HistogramVec
+	decodeTokPerSec        *prometheus.HistogramVec
 	// exporter 自监控
 	lines    prometheus.Counter
 	offset   prometheus.Gauge
@@ -59,6 +76,44 @@ type metrics struct {
 
 	// 富化:后端 pod IP → route/model(给每条指标打稳定的 route label)。nil=不富化(route=unknown)。
 	resolver *podRouteResolver
+
+	// req_model comes from the request body, i.e. from the client, so its values are not bounded
+	// by anything we configure (a route without per-model pools forwards any "model", and
+	// rejected requests are logged too). reqModels keeps the distinct values already used as
+	// labels; past reqModelMax new ones become "other". See reqModelLabel.
+	reqModelMu  sync.Mutex
+	reqModels   map[string]struct{}
+	reqModelMax int
+}
+
+// reqModelMaxLen caps one req_model label value; longer names are cut, not dropped.
+const reqModelMaxLen = 128
+
+// reqModelLabel maps a request's model to a bounded label value: "unknown" when absent, the
+// name itself while fewer than reqModelMax distinct names have been seen, "other" after that.
+// Without the bound any client could create series at will by sending random model names.
+func (m *metrics) reqModelLabel(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	if len(v) > reqModelMaxLen {
+		// Cut on bytes, then drop a rune split by the cut: a label value must be valid UTF-8
+		// (WithLabelValues panics otherwise).
+		v = strings.ToValidUTF8(v[:reqModelMaxLen], "")
+	}
+	m.reqModelMu.Lock()
+	defer m.reqModelMu.Unlock()
+	if _, ok := m.reqModels[v]; ok {
+		return v
+	}
+	if len(m.reqModels) >= m.reqModelMax {
+		return "other"
+	}
+	m.reqModels[v] = struct{}{}
+	if len(m.reqModels) == m.reqModelMax {
+		log.Printf("warn: req_model reached %d distinct values; further new ones are labelled \"other\" (BODYLOG_REQ_MODEL_MAX_VALUES)", m.reqModelMax)
+	}
+	return v
 }
 
 func newMetrics(reg *prometheus.Registry) *metrics {
@@ -84,14 +139,25 @@ func newMetrics(reg *prometheus.Registry) *metrics {
 		}, labels)
 	}
 	m := &metrics{
-		requests:      ctr("bodylog_requests_total", "请求数", []string{"service", "route", "backend", "model", "status_class", "stream"}),
-		promptTok:     ctr("bodylog_prompt_tokens_total", "prompt token 累计", srbm),
-		completionTok: ctr("bodylog_completion_tokens_total", "completion token 累计", srbm),
-		cachedTok:     ctr("bodylog_cached_tokens_total", "cached token 累计", srbm),
-		// usage.prompt_tokens_details.cached_tokens is what clients and billing see; some sglang
-		// builds also send actual_usage with the engine's own count, which can differ. This is that
-		// one, counted only for responses that reported it.
-		actualCachedTok: ctr("bodylog_actual_cached_tokens_total", "actual_usage.prompt_tokens_details.cached_tokens 累计(仅上游返回 actual_usage 的请求)", srbm),
+		generationRequests:     ctr("bodylog_generation_requests_total", "Generation requests, excluding health and model discovery", []string{"service", "route", "backend"}),
+		generationPrompt:       ctr("bodylog_generation_prompt_tokens_total", "Generation prompt tokens", []string{"service", "route", "backend"}),
+		generationCompletion:   ctr("bodylog_generation_completion_tokens_total", "Generation completion tokens", []string{"service", "route", "backend"}),
+		generationCached:       ctr("bodylog_generation_cached_tokens_total", "Generation cached tokens", []string{"service", "route", "backend"}),
+		generationMissingUsage: ctr("bodylog_generation_missing_usage_requests_total", "Generation requests without usable token usage", []string{"service", "route", "backend"}),
+		generationTTFT:         hist("bodylog_generation_ttft_seconds", "Generation TTFT", []string{"service", "route", "backend"}),
+		generationOverall:      hist("bodylog_generation_overall_output_tok_per_second", "Generation overall TPS", []string{"service", "route", "backend"}),
+		generationDecode:       hist("bodylog_generation_decode_output_tok_per_second", "Generation decode TPS", []string{"service", "route", "backend"}),
+		requests:               ctr("bodylog_requests_total", "请求数", []string{"service", "route", "backend", "model", "req_model", "status_class", "stream"}),
+		promptTok:              ctr("bodylog_prompt_tokens_total", "prompt token 累计", srbm),
+		completionTok:          ctr("bodylog_completion_tokens_total", "completion token 累计", srbm),
+		cachedTok:              ctr("bodylog_cached_tokens_total", "cached token 累计", srbm),
+		// usage.prompt_tokens_details.cached_tokens is what clients and billing see; some sglang builds
+		// also send actual_usage with the engine's own count, which can differ. These two are that count's
+		// numerator and denominator, fed by the SAME requests -- only those whose actual_usage reported
+		// both -- so their ratio is the engine-reported cache hit rate even on a route where only some
+		// responses carry actual_usage.
+		actualPromptTok: ctr("bodylog_actual_prompt_tokens_total", "actual_usage prompt tokens (only responses whose actual_usage reports both prompt and cached tokens)", srbm),
+		actualCachedTok: ctr("bodylog_actual_cached_tokens_total", "actual_usage cached tokens (same requests as bodylog_actual_prompt_tokens_total)", srbm),
 		reasoningTok:    ctr("bodylog_reasoning_tokens_total", "reasoning token 累计", srbm),
 		totalTok:        ctr("bodylog_total_tokens_total", "total token 累计", srbm),
 		reqBytes:        ctr("bodylog_req_bytes_total", "请求体字节累计", srbm),
@@ -113,8 +179,16 @@ func newMetrics(reg *prometheus.Registry) *metrics {
 		lastTs:           prometheus.NewGauge(prometheus.GaugeOpts{Name: "bodylog_exporter_last_ts_seconds", Help: "最新 observe 行的结束时刻(unix 秒),判滞后"}),
 		recovers:         prometheus.NewCounter(prometheus.CounterOpts{Name: "bodylog_exporter_recovery_total", Help: "跨天缺口 HTTP 补读次数"}),
 	}
+	m.reqModels = map[string]struct{}{}
+	m.reqModelMax = envOrInt("BODYLOG_REQ_MODEL_MAX_VALUES", 128)
+	if m.reqModelMax < 1 {
+		// 0 or less would label every request "other" and make req_model useless.
+		log.Printf("warn: BODYLOG_REQ_MODEL_MAX_VALUES=%d is < 1, using 128", m.reqModelMax)
+		m.reqModelMax = 128
+	}
 	reg.MustRegister(
-		m.requests, m.promptTok, m.completionTok, m.cachedTok, m.actualCachedTok, m.reasoningTok, m.totalTok,
+		m.requests, m.generationRequests, m.generationPrompt, m.generationCompletion, m.generationCached,
+		m.generationMissingUsage, m.generationTTFT, m.generationOverall, m.generationDecode, m.promptTok, m.completionTok, m.cachedTok, m.actualPromptTok, m.actualCachedTok, m.reasoningTok, m.totalTok,
 		m.reqBytes, m.respBytes, m.finishReason, m.rt, m.ttft, m.outTokPerSec,
 		m.overallTokPerSec, m.decodeTokPerSec,
 		m.lines, m.offset, m.lastTs, m.recovers,
@@ -153,9 +227,29 @@ func orDefault(s, def string) string {
 }
 
 // observe:把一条明细行累加进 Prometheus。0/空字段按"缺测"跳过,不污染分位/不造无谓 series。
+func generationRequest(d detailRecord) bool {
+	if d.Method != "POST" {
+		return false
+	}
+	u, err := url.ParseRequestURI(d.URI)
+	if err != nil {
+		return false
+	}
+	for _, suffix := range []string{"/v1/chat/completions", "/v1/completions", "/v1/messages", "/generate"} {
+		if strings.HasSuffix(u.Path, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *metrics) observe(d detailRecord) {
 	backend := orDefault(d.Backend, "(none)")
 	model := orDefault(d.Model, "unknown") // model 纯来自明细,不做兜底
+	// req_model is only a label on bodylog_requests_total: rejected requests (openresty's own
+	// 429/400) have no response model and no backend, so this is the one way to count them per
+	// model. Never used to fill `model`, which means what the response says served the request.
+	reqModel := m.reqModelLabel(d.ReqModel)
 	// 富化:后端 pod IP → service(= ns/name,主聚合维度)+ route(nginx.route,省略则 metadata.name)。未命中回退 unknown。
 	route, service := "unknown", "unknown"
 	if m.resolver != nil {
@@ -171,7 +265,38 @@ func (m *metrics) observe(d detailRecord) {
 	sc := statusClass(d.Status)
 	sl := streamLabel(d.Stream)
 
-	m.requests.WithLabelValues(service, route, backend, model, sc, sl).Inc()
+	m.requests.WithLabelValues(service, route, backend, model, reqModel, sc, sl).Inc()
+	// Stable service/backend labels establish a baseline before the first model/usage appears.
+	generation := m.generationRequests.WithLabelValues(service, route, backend)
+	prompt := m.generationPrompt.WithLabelValues(service, route, backend)
+	completion := m.generationCompletion.WithLabelValues(service, route, backend)
+	cached := m.generationCached.WithLabelValues(service, route, backend)
+	missingUsage := m.generationMissingUsage.WithLabelValues(service, route, backend)
+	ttft := m.generationTTFT.WithLabelValues(service, route, backend)
+	overall := m.generationOverall.WithLabelValues(service, route, backend)
+	decode := m.generationDecode.WithLabelValues(service, route, backend)
+	if generationRequest(d) {
+		generation.Inc()
+		if d.PromptTokens < 0 || d.CompletionTokens < 0 || d.CachedTokens < 0 ||
+			d.PromptTokens == 0 && d.CompletionTokens == 0 && d.TotalTokens == 0 && d.CachedTokens == 0 {
+			missingUsage.Inc()
+		} else {
+			prompt.Add(float64(d.PromptTokens))
+			completion.Add(float64(d.CompletionTokens))
+			cached.Add(float64(d.CachedTokens))
+		}
+		if sc == "2xx" && d.Frt > 0 && d.Stream != nil && *d.Stream {
+			ttft.Observe(d.Frt)
+		}
+		if sc == "2xx" && d.CompletionTokens > 0 {
+			if d.Rt > 0 {
+				overall.Observe(float64(d.CompletionTokens) / d.Rt)
+			}
+			if duration := d.Lct - d.Frt; duration > .3 {
+				decode.Observe(float64(d.CompletionTokens) / duration)
+			}
+		}
+	}
 	if d.PromptTokens > 0 {
 		m.promptTok.WithLabelValues(service, route, backend, model).Add(float64(d.PromptTokens))
 	}
@@ -181,7 +306,10 @@ func (m *metrics) observe(d detailRecord) {
 	if d.CachedTokens > 0 {
 		m.cachedTok.WithLabelValues(service, route, backend, model).Add(float64(d.CachedTokens))
 	}
-	if d.ActualCachedTokens != nil && *d.ActualCachedTokens > 0 {
+	if d.ActualPromptTokens != nil && d.ActualCachedTokens != nil && *d.ActualPromptTokens > 0 && *d.ActualCachedTokens >= 0 {
+		m.actualPromptTok.WithLabelValues(service, route, backend, model).Add(float64(*d.ActualPromptTokens))
+		// Add(0) still creates the series, so a route that reports actual_usage with nothing cached
+		// shows 0% instead of no data.
 		m.actualCachedTok.WithLabelValues(service, route, backend, model).Add(float64(*d.ActualCachedTokens))
 	}
 	if d.ReasoningTokens > 0 {

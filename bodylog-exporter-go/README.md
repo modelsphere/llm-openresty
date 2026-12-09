@@ -21,6 +21,27 @@ into Prometheus, for Grafana boards and for **autoscaling** (LLMScaler / KEDA / 
 Endpoint: `GET <listen>/metrics` (default `:9110`, Prometheus text format, no
 authentication -- it carries aggregates only, never request bodies).
 
+### Generation metrics (dimensions: `service` / `route` / `backend`)
+
+`bodylog_generation_requests_total` counts POST requests to `/v1/chat/completions`,
+`/v1/completions`, `/v1/messages` and `/generate`, including failed requests and
+paths with route prefixes or query strings. Health and model-discovery requests
+can initialize a zero baseline but do not increase this counter. Records missing
+method or URI are retained in the existing HTTP metrics, but are not classified as
+generation requests. `bodylog_requests_total` keeps its semantics; its only new label is `req_model`
+(see the table below).
+
+Generation metrics also include `bodylog_generation_prompt_tokens_total`,
+`bodylog_generation_completion_tokens_total`, `bodylog_generation_cached_tokens_total`,
+`bodylog_generation_missing_usage_requests_total`, `bodylog_generation_ttft_seconds`,
+`bodylog_generation_overall_output_tok_per_second`, and
+`bodylog_generation_decode_output_tok_per_second`. These metrics omit the `model`
+label and initialize zero counters and empty histograms when traffic is observed,
+so an initial short burst can be measured. Requests without usable usage are
+counted separately; they must not be interpreted as zero traffic. Histograms only
+include successful generation requests, and decode samples retain the existing
+0.3-second minimum duration. Histograms use native Prometheus format.
+
 ### Traffic metrics (dimensions: `service` / `route` / `backend` / `model`)
 
 **Every traffic metric carries four dimensions**: `service` (the ModelRoute's
@@ -34,10 +55,12 @@ exist only in-cluster and degrade to `unknown` on bare metal.
 
 | Metric | Type | Extra labels | Meaning |
 |---|---|---|---|
-| `bodylog_requests_total` | counter | `status_class`, `stream` | Requests |
+| `bodylog_requests_total` | counter | `req_model`, `status_class`, `stream` | Requests. `req_model` is the model the request body asked for (`unknown` if absent); unlike `model` it is set for requests openresty rejects itself (429/400), so `sum by(req_model)(rate(bodylog_requests_total{status_class="4xx"}[5m]))` counts rejections per model. The value comes from the client, so it is bounded: the first `BODYLOG_REQ_MODEL_MAX_VALUES` (default 128) distinct names are kept, later new ones become `other` (a value < 1 falls back to 128). Names are cut at 128 bytes, so names that differ only after byte 128 share one label |
 | `bodylog_prompt_tokens_total` | counter | — | Prompt tokens |
 | `bodylog_completion_tokens_total` | counter | — | Completion tokens |
 | `bodylog_cached_tokens_total` | counter | — | Cached (prefix-hit) tokens |
+| `bodylog_actual_prompt_tokens_total` | counter | — | `actual_usage.prompt_tokens` (some sglang builds return `actual_usage`, the engine's own count, next to `usage`); only responses whose `actual_usage` reports both prompt and cached tokens |
+| `bodylog_actual_cached_tokens_total` | counter | — | `actual_usage.prompt_tokens_details.cached_tokens`, same requests as above, so `rate(actual_cached) / rate(actual_prompt)` is the engine-reported cache hit rate. `bodylog_cached_tokens_total` keeps counting `usage`'s figure (what clients and billing see) |
 | `bodylog_reasoning_tokens_total` | counter | — | Reasoning tokens (reasoning models only) |
 | `bodylog_total_tokens_total` | counter | — | Total tokens |
 | `bodylog_req_bytes_total` | counter | — | Request body bytes |

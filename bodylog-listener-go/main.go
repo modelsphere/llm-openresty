@@ -158,7 +158,8 @@ type detailRecord struct {
 	Backend          string  `json:"backend"`                // 归一化后的真实后端 host:port（= 聚合用的 peer key）
 	Mode             string  `json:"mode,omitempty"`
 	SessionSrc       string  `json:"session_src,omitempty"`
-	Model            string  `json:"model,omitempty"`
+	Model            string  `json:"model,omitempty"`     // model the response reports (2xx only; what actually served it)
+	ReqModel         string  `json:"req_model,omitempty"` // model the client asked for, from req_body (set even when openresty rejects)
 	FinishReason     string  `json:"finish_reason,omitempty"`
 	Frt              float64 `json:"frt"` // first_chunk_t（≈ TTFT，流式首 token）
 	Lct              float64 `json:"lct"` // last_chunk_t
@@ -175,6 +176,8 @@ type detailRecord struct {
 	// count next to usage). Absent unless the response had actual_usage, so "not reported" and
 	// "reported 0" stay apart.
 	ActualCachedTokens *int64 `json:"actual_cached_tokens,omitempty"`
+	// actual_usage.prompt_tokens, the denominator for ActualCachedTokens; absent the same way.
+	ActualPromptTokens *int64 `json:"actual_prompt_tokens,omitempty"`
 }
 
 // extractDetail: 从 assembleEntry 解析好的 map 里抽出 metrics 明细，不带任何正文。
@@ -189,6 +192,7 @@ func extractDetail(m map[string]any) detailRecord {
 		URI:              getString(m["uri"]),
 		Method:           getString(m["method"]),
 		Stream:           streamOf(m),
+		ReqModel:         reqModelOf(m),
 		Status:           getInt64(m["status"]),
 		Peer:             getString(m["peer"]),
 		ForwardedTo:      getString(m["forwarded_to"]),
@@ -210,6 +214,10 @@ func extractDetail(m map[string]any) detailRecord {
 	if u.hasActualCached {
 		v := u.actualCached
 		d.ActualCachedTokens = &v
+	}
+	if u.hasActualPrompt {
+		v := u.actualPrompt
+		d.ActualPromptTokens = &v
 	}
 	if rm, ok := m["resp_meta"].(map[string]any); ok {
 		d.Model = getString(rm["model"])
@@ -280,7 +288,7 @@ type respFields struct {
 	finishReason string
 	model        string
 	usage        any
-	actualUsage  any // some sglang builds: a second token count next to usage (openresty may strip it from the client response)
+	actualUsage  any // some sglang builds: a second token count next to usage; read at both placements
 	toolCalls    []any
 	stopReason   string // Anthropic
 	errorObj     any
@@ -328,6 +336,31 @@ func extractFromObj(obj map[string]any, rf *respFields) {
 			}
 			if fr, ok := cm["finish_reason"].(string); ok && fr != "" {
 				rf.finishReason = fr
+			}
+			// Some sglang builds put the real usage / actual_usage INSIDE the choice on the
+			// frame that carries finish_reason, and at the top level only on the trailing
+			// "choices":[] frame -- which a client that did not ask for
+			// stream_options.include_usage never receives. Reading the top level alone left
+			// those streams with no token counts recorded at all, and once openresty's
+			// strip_actual_usage removes the per-choice copy from the client response the
+			// value is gone for good. Last writer wins, matching the top-level handling
+			// below: a later frame's numbers are the final ones.
+			//
+			// ONLY ON THE FINAL FRAME. Measured on that build, the per-choice numbers are the
+			// FINAL totals: with max_tokens=20 over ~18 content frames, the finish frame's
+			// choices[0].usage read completion_tokens=20 and matched the trailing frame's
+			// top-level copy field for field. But nothing in the wire format says a per-choice
+			// usage could not be a PER-CHUNK delta on some other build, and recording a partial
+			// count as the request's total would be worse than recording none: a missing usage
+			// is visibly missing, a wrong one is not. So this is accepted only where the final
+			// totals belong -- the frame that closes the choice.
+			if fr, _ := cm["finish_reason"].(string); fr != "" {
+				if u, ok := cm["usage"].(map[string]any); ok && u != nil {
+					rf.usage = u
+				}
+				if u, ok := cm["actual_usage"].(map[string]any); ok && u != nil {
+					rf.actualUsage = u
+				}
 			}
 		}
 	}
@@ -645,15 +678,31 @@ func assembleEntry(metaJSON, req, resp []byte, sourceAddr string) (map[string]an
 		m["source_addr"] = sourceAddr
 	}
 	// req_body：utf8 → 直接放，否则 base64
+	reqStr := string(req) // one copy, shared by req_body and the req_model scan below
 	if len(req) > 0 {
-		if utf8.Valid(req) {
-			m["req_body"] = string(req)
+		if utf8.ValidString(reqStr) {
+			m["req_body"] = reqStr
 		} else {
 			m["req_body"] = base64.StdEncoding.EncodeToString(req)
 			m["req_body_b64"] = true
 		}
 	} else {
 		m["req_body"] = ""
+	}
+	// req_model in the full record too, not only in the details: whatever reads the hourly files
+	// (log shippers into a log store, ad-hoc greps) gets the requested model without parsing a
+	// body of up to 10 MiB itself. Absent when the body names no top-level model.
+	//
+	// Read from the raw bytes, not from req_body: a body that is not valid UTF-8 is stored as
+	// base64 above, and that is common for exactly the bodies this matters for -- openresty cuts
+	// a body at 10 MiB on a byte boundary, often inside a multi-byte character -- while the
+	// top-level "model" itself is still plain JSON.
+	reqModel := topLevelString(reqStr, "model")
+	if reqModel != "" {
+		m["req_model"] = reqModel
+	} else {
+		// The record and the details must agree: no stale value from the sender's meta.
+		delete(m, "req_model")
 	}
 	// resp_body 处理（option D）：
 	//   - status >= 400：完整 SSE wire（lossless 复盘）
@@ -705,6 +754,9 @@ func assembleEntry(metaJSON, req, resp []byte, sourceAddr string) (map[string]an
 	if err != nil {
 		return nil, nil, fmt.Errorf("entry marshal: %w", err)
 	}
+	// Cached after marshalling (so it stays out of the record), empty included: a body without a
+	// model is not scanned again for the details record.
+	m["__req_model"] = reqModel
 	return m, append(out, '\n'), nil
 }
 
@@ -1198,6 +1250,8 @@ type usageTokens struct {
 	prompt, cached, compl, total, reasoning int64
 	actualCached                            int64 // actual_usage.prompt_tokens_details.cached_tokens
 	hasActualCached                         bool  // the response carried actual_usage with that field
+	actualPrompt                            int64 // actual_usage.prompt_tokens
+	hasActualPrompt                         bool
 }
 
 // extractUsage: 从 resp_meta.usage 抽 token 计数，兼容 OpenAI(prompt/completion_tokens)
@@ -1211,6 +1265,9 @@ func extractUsage(m map[string]any) usageTokens {
 		return u
 	}
 	if au, ok := rm["actual_usage"].(map[string]any); ok {
+		if v, ok := au["prompt_tokens"].(float64); ok { // a number; null or missing = not reported
+			u.actualPrompt, u.hasActualPrompt = int64(v), true
+		}
 		if d, ok := au["prompt_tokens_details"].(map[string]any); ok {
 			if v, ok := d["cached_tokens"].(float64); ok { // a number; null or missing = not reported
 				u.actualCached, u.hasActualCached = int64(v), true
@@ -1288,6 +1345,94 @@ func extractStream(m map[string]any) *bool {
 	return &v
 }
 
+// extractReqModel returns the top-level "model" of the request body, i.e. the model the client
+// asked for. It is kept apart from Model (the name the response reports): the two can differ
+// (aliases, routers that rewrite it), and Model is empty whenever there is no 2xx response --
+// openresty's own 429/400 replies carry no model -- so without this those rejections cannot be
+// attributed to a model at all.
+// Empty when req_body is empty, base64 (non-utf8) or has no top-level string "model".
+func extractReqModel(m map[string]any) string {
+	if b, _ := m["req_body_b64"].(bool); b {
+		return ""
+	}
+	return topLevelString(getString(m["req_body"]), "model")
+}
+
+// reqModelOf returns the value assembleEntry cached in m (empty included), so the details record
+// does not scan the body a second time; a map that did not come from assembleEntry is scanned.
+func reqModelOf(m map[string]any) string {
+	if v, ok := m["__req_model"].(string); ok {
+		return v
+	}
+	return extractReqModel(m)
+}
+
+// topLevelString finds key in the outermost JSON object of body and returns its value if that
+// value is a string. It walks the bytes once, tracking nesting and string boundaries, instead of
+// json.Unmarshal-ing a body that can be several MB. Only depth-1 keys match: a "model" inside
+// metadata or tool schemas is ignored, and so is any "model" text inside message content (it
+// sits inside a JSON string there). If the key appears more than once the last one wins, as in
+// cjson (openresty) and encoding/json, so the value is the one the request was routed by. A body
+// cut short (truncated capture) yields what was found before the cut, or "".
+func topLevelString(body, key string) string {
+	want := `"` + key + `"`
+	found := ""
+	depth := 0
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			end := stringEnd(body, i)
+			if end < 0 {
+				return found
+			}
+			if depth == 1 && body[i:end+1] == want {
+				j := skipSpace(body, end+1)
+				if j < len(body) && body[j] == ':' {
+					j = skipSpace(body, j+1)
+					if j < len(body) && body[j] == '"' {
+						vend := stringEnd(body, j)
+						if vend < 0 {
+							return found
+						}
+						var v string
+						if json.Unmarshal([]byte(body[j:vend+1]), &v) == nil {
+							found = v
+						}
+						end = vend
+					}
+				}
+			}
+			i = end
+		}
+	}
+	return found
+}
+
+// stringEnd returns the index of the closing quote of the JSON string opening at body[start],
+// or -1 if the body ends first.
+func stringEnd(body string, start int) int {
+	for i := start + 1; i < len(body); i++ {
+		switch body[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
+func skipSpace(body string, i int) int {
+	for i < len(body) && (body[i] == ' ' || body[i] == '\t' || body[i] == '\n' || body[i] == '\r') {
+		i++
+	}
+	return i
+}
+
 // streamOf 取请求的 stream(*bool)。handleConn 会预先把 extractStream 结果缓存进
 // m["__stream"](避免 ingest 与 extractDetail 各扫一遍 req_body);没缓存时现算兜底。
 func streamOf(m map[string]any) *bool {
@@ -1330,11 +1475,12 @@ func sqlStr(s string) string {
 const detailsColumns = "{" +
 	"'ts':'VARCHAR','ts_end':'VARCHAR','request_id':'VARCHAR','source_addr':'VARCHAR','uri':'VARCHAR'," +
 	"'method':'VARCHAR','stream':'BOOLEAN','status':'BIGINT','peer':'VARCHAR','forwarded_to':'VARCHAR'," +
-	"'backend':'VARCHAR','mode':'VARCHAR','session_src':'VARCHAR','model':'VARCHAR'," +
+	"'backend':'VARCHAR','mode':'VARCHAR','session_src':'VARCHAR','model':'VARCHAR','req_model':'VARCHAR'," +
 	"'finish_reason':'VARCHAR','frt':'DOUBLE','lct':'DOUBLE','rt':'DOUBLE'," +
 	"'chunk_count':'BIGINT','req_bytes':'BIGINT','resp_bytes':'BIGINT'," +
 	"'prompt_tokens':'BIGINT','completion_tokens':'BIGINT','cached_tokens':'BIGINT'," +
-	"'total_tokens':'BIGINT','reasoning_tokens':'BIGINT','actual_cached_tokens':'BIGINT'}"
+	"'total_tokens':'BIGINT','reasoning_tokens':'BIGINT','actual_cached_tokens':'BIGINT'," +
+	"'actual_prompt_tokens':'BIGINT'}"
 
 // readDetailsJSON: 用显式 schema 读明细 jsonl 的 DuckDB 表达式。arg 是单个 sqlStr 路径
 // 或文件名列表（read_json 两者都接受）。rotateDetails 与 metricsHandler 共用，保证写/读
