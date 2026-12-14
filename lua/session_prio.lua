@@ -26,9 +26,10 @@ M.HEADER = "x-phanrouter-session"
 -- Hardcoded fallbacks; route.lua M.DEFAULTS carries the same values so
 -- /_route_opts shows one source of truth. A conf error must never break a
 -- route, so validate_* logs ERR and swaps in these.
-local DEF_R_NEW, DEF_SEVERE, DEF_FULL_TURN = 0.85, 1.5, 32
+local DEF_R_NEW, DEF_SEVERE, DEF_FULL_TURN = 0.9, 1.5, 32
 local DEF_RELEASE, DEF_WARN_FRAC = 0.9, 0.2
 local DEF_T1_PROBES = 1
+local DEF_TURN_OFFSET = 5
 
 M.DEFAULTS = {
     r_new     = DEF_R_NEW,
@@ -37,6 +38,7 @@ M.DEFAULTS = {
     release   = DEF_RELEASE,
     warn_frac = DEF_WARN_FRAC,
     t1_probes = DEF_T1_PROBES,
+    turn_offset = DEF_TURN_OFFSET,
 }
 
 -- ── Effective on/off ─────────────────────────────────────────────────────────
@@ -90,7 +92,7 @@ end
 --   frac  = min(1, log2(b) / log2(full_turn))
 --   share = r_new + (1 - r_new) * frac      -- concurrency ceiling factor
 --   tol   = 1 + (severe - 1) * frac         -- EWMA threshold multiplier
--- With the defaults this gives share 0.85/0.88/0.91/0.94/0.97/1.0 and
+-- With the defaults this gives share 0.90/0.92/0.94/0.96/0.98/1.0 and
 -- tol 1.0/1.1/1.2/1.3/1.4/1.5 over the 6 buckets.
 -- A session_prio_table override replaces this wholesale (validated first).
 local function round3(x) return math.floor(x * 1000 + 0.5) / 1000 end
@@ -158,6 +160,7 @@ function M.validate_opts(opts, name)
     opts.session_prio_release   = num("session_prio_release", DEF_RELEASE, 0, 1, true, true)
     opts.session_prio_warn_frac = num("session_prio_warn_frac", DEF_WARN_FRAC, 0, 1, true, true)
     opts.session_prio_t1_probes = num("session_prio_t1_probes", DEF_T1_PROBES, 0, nil, false, false, true)
+    opts.session_prio_turn_offset = num("session_prio_turn_offset", DEF_TURN_OFFSET, 0, nil, false, false, true)
     if opts.session_prio_table ~= nil then
         if M.validate_table(opts.session_prio_table) then
             opts._sp_table = opts.session_prio_table
@@ -182,16 +185,51 @@ function M.validate_opts(opts, name)
     end
 end
 
--- Bucket index for a turn: the largest min_turn <= turn. Turns beyond the top
--- bound clamp to the top bucket. nohdr traffic uses the top bucket's policy but
--- is counted separately (see counter functions below).
-function M.bucket_of(table_, turn)
+-- Turn offset (session_prio_turn_offset, default 5): every turn > 1 is bucketed
+-- as turn + offset; turn 1 never is. Continuation probability jumps at turn 2
+-- and then plateaus (issue #39), so a session that came back once belongs well
+-- up the curve, while turn 1's ceiling -- and with it how many new sessions get
+-- shed -- stays put. The shifted turn picks the whole bucket row: share, tol,
+-- counters and the 429 turn_bucket all follow it. Applies to a
+-- session_prio_table override too.
+function M.effective_turn(turn, offset)
+    if turn > 1 and offset and offset > 0 then return turn + offset end
+    return turn
+end
+
+-- Bucket index for a turn: the largest min_turn <= effective_turn(turn, offset)
+-- (offset nil = 0). Turns beyond the top bound clamp to the top bucket. nohdr
+-- traffic uses the top bucket's policy but is counted separately (see counter
+-- functions below).
+function M.bucket_of(table_, turn, offset)
+    turn = M.effective_turn(turn, offset)
     local idx = 1
     for i, b in ipairs(table_) do
         if turn < b.min_turn then break end
         idx = i
     end
     return idx
+end
+
+-- Real (un-offset) turns that land in bucket idx, for /_session_status.
+-- Returns (lo, hi) with hi == nil for the open-ended top bucket, or nil when no
+-- real turn reaches the bucket (an offset can skip low buckets entirely).
+function M.raw_turn_range(table_, idx, offset)
+    offset = (offset and offset > 0) and offset or 0
+    local lo_eff = table_[idx].min_turn
+    local hi_eff = table_[idx + 1] and (table_[idx + 1].min_turn - 1) or nil
+    -- Turn 1 is never shifted; it lands in the bucket holding effective turn 1.
+    local has1 = M.bucket_of(table_, 1) == idx
+    -- Turns >= 2 map to t + offset: t in [lo_eff - offset, hi_eff - offset], t >= 2.
+    local lo = math.max(2, lo_eff - offset)
+    local hi = hi_eff and (hi_eff - offset) or nil
+    local has_warm = (hi == nil) or (hi >= lo)
+    if has1 then
+        if has_warm and lo == 2 then return 1, hi end
+        return 1, 1
+    end
+    if not has_warm then return nil end
+    return lo, hi
 end
 
 -- ── Counters (session_stat dict) ────────────────────────────────────────────

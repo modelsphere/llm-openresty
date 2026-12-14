@@ -67,7 +67,7 @@ eq("JSON array -> bad", class, "bad")
 info, class = sp.parse_header('{"session_id":"s","turn":2,"extra":true}')
 eq("extra fields ok", class, "ok")
 
--- == derived table values (defaults r_new=0.85 severe=1.5 full_turn=32) ==
+-- == derived table values (defaults r_new=0.9 severe=1.5 full_turn=32) ==
 print("== derived table (defaults) ==")
 -- validate_opts wants ngx.log / ngx.shared; under resty ngx.log exists but
 -- there is no shared dict. Build a minimal opts and validate it.
@@ -79,7 +79,7 @@ local function mkopts(t)
 end
 local o = mkopts()
 eq("default bucket count", #o._sp_table, 6)
-local exp_share  = { [1] = 0.85, [2] = 0.88, [4] = 0.91, [8] = 0.94, [16] = 0.97, [32] = 1.0 }
+local exp_share  = { [1] = 0.9,  [2] = 0.92, [4] = 0.94, [8] = 0.96, [16] = 0.98, [32] = 1.0 }
 local exp_tol    = { [1] = 1.0,  [2] = 1.1,  [4] = 1.2,  [8] = 1.3,  [16] = 1.4,  [32] = 1.5 }
 for _, b in ipairs(o._sp_table) do
     eq("share@" .. b.min_turn, b.share, exp_share[b.min_turn])
@@ -123,6 +123,79 @@ eq("override turn 5 -> b1", sp.bucket_of(ot._sp_table, 5), 1)
 eq("override turn 10 -> b10", sp.bucket_of(ot._sp_table, 10), 2)
 eq("override turn 99 -> b10", sp.bucket_of(ot._sp_table, 99), 2)
 
+-- == turn offset (issue #39) ==
+print("== turn offset ==")
+eq("default offset is 5", o.session_prio_turn_offset, 5)
+eq("effective_turn: turn 1 never shifted", sp.effective_turn(1, 5), 1)
+eq("effective_turn: turn 2 + 5", sp.effective_turn(2, 5), 7)
+eq("effective_turn: offset 0 is identity", sp.effective_turn(9, 0), 9)
+eq("effective_turn: offset nil is identity", sp.effective_turn(9, nil), 9)
+-- bucket_of without an offset arg keeps the raw mapping (callers outside access.lua)
+eq("bucket_of no offset arg: turn 2 -> b2", sp.bucket_of(tbl, 2), 2)
+-- default curve, offset 5: 1 | 2 -> 7 (b4) | 3..10 -> 8..15 (b8) | 11..26 (b16) | 27+ (b32)
+eq("offset 5: turn 1 -> b1", sp.bucket_of(tbl, 1, 5), 1)
+eq("offset 5: turn 2 -> b4", sp.bucket_of(tbl, 2, 5), 3)
+eq("offset 5: turn 3 -> b8", sp.bucket_of(tbl, 3, 5), 4)
+eq("offset 5: turn 10 -> b8", sp.bucket_of(tbl, 10, 5), 4)
+eq("offset 5: turn 11 -> b16", sp.bucket_of(tbl, 11, 5), 5)
+eq("offset 5: turn 26 -> b16", sp.bucket_of(tbl, 26, 5), 5)
+eq("offset 5: turn 27 -> b32", sp.bucket_of(tbl, 27, 5), 6)
+eq("offset 5: turn 1e9 -> b32 (no overflow)", sp.bucket_of(tbl, 1e9, 5), 6)
+-- the shifted turn picks the whole row: share AND tol
+eq("offset 5: turn 2 share", tbl[sp.bucket_of(tbl, 2, 5)].share, 0.94)
+eq("offset 5: turn 2 tol", tbl[sp.bucket_of(tbl, 2, 5)].tol, 1.2)
+-- applies to an override table as well
+eq("override offset 5: turn 1 -> b1", sp.bucket_of(ot._sp_table, 1, 5), 1)
+eq("override offset 5: turn 5 -> b10", sp.bucket_of(ot._sp_table, 5, 5), 2)
+eq("override offset 5: turn 4 -> b1", sp.bucket_of(ot._sp_table, 4, 5), 1)
+
+-- issue #39's share table (r_new 0.92, full_turn 32): t1 / t2 / t3 / t4 / t8 / t16
+local t92 = sp.derive_table(0.92, 1.5, 32)
+local function shares(off)
+    local r = {}
+    for _, t in ipairs({ 1, 2, 3, 4, 8, 16 }) do r[#r + 1] = string.format("%.3f", t92[sp.bucket_of(t92, t, off)].share) end
+    return table.concat(r, " ")
+end
+eq("issue table +0",  shares(0),  "0.920 0.936 0.936 0.952 0.968 0.984")
+eq("issue table +5",  shares(5),  "0.920 0.952 0.968 0.968 0.968 0.984")
+eq("issue table +10", shares(10), "0.920 0.968 0.968 0.968 0.984 0.984")
+-- (the issue lists 0.984 at t16; 16 + 20 = 36 is past the top bound, so 1.0)
+eq("issue table +20", shares(20), "0.920 0.984 0.984 0.984 0.984 1.000")
+
+-- validation: integer >= 0, else ERR + default 5
+eq("offset 0 kept", mkopts({ session_prio_turn_offset = 0 }).session_prio_turn_offset, 0)
+eq("offset 20 kept", mkopts({ session_prio_turn_offset = 20 }).session_prio_turn_offset, 20)
+eq("offset -1 -> default 5", mkopts({ session_prio_turn_offset = -1 }).session_prio_turn_offset, 5)
+eq("offset 2.5 -> default 5", mkopts({ session_prio_turn_offset = 2.5 }).session_prio_turn_offset, 5)
+eq("offset \"10\" (string) -> default 5", mkopts({ session_prio_turn_offset = "10" }).session_prio_turn_offset, 5)
+
+-- raw_turn_range: the real turns each bucket serves (/_session_status turns=)
+local function ranges(t, off)
+    local r = {}
+    for i = 1, #t do
+        local lo, hi = sp.raw_turn_range(t, i, off)
+        r[#r + 1] = not lo and "none" or (hi == nil and (lo .. "+")) or (lo == hi and tostring(lo)) or (lo .. "-" .. hi)
+    end
+    return table.concat(r, " ")
+end
+eq("ranges offset 0", ranges(tbl, 0), "1 2-3 4-7 8-15 16-31 32+")
+eq("ranges offset 5", ranges(tbl, 5), "1 none 2 3-10 11-26 27+")
+eq("ranges offset 10", ranges(tbl, 10), "1 none none 2-5 6-21 22+")
+eq("ranges offset 40 (saturated)", ranges(tbl, 40), "1 none none none none 2+")
+eq("ranges override offset 0", ranges(ot._sp_table, 0), "1-9 10+")
+eq("ranges override offset 5", ranges(ot._sp_table, 5), "1-4 5+")
+eq("ranges single-bucket table", ranges({ { min_turn = 1, share = 1, tol = 1 } }, 5), "1+")
+-- every turn's bucket agrees with raw_turn_range (offsets 0..12, turns 1..60)
+local agree = true
+for off = 0, 12 do
+    for t = 1, 60 do
+        local i = sp.bucket_of(tbl, t, off)
+        local lo, hi = sp.raw_turn_range(tbl, i, off)
+        if not lo or t < lo or (hi and t > hi) then agree = false end
+    end
+end
+truthy("bucket_of and raw_turn_range agree (offsets 0-12, turns 1-60)", agree)
+
 local function invalid_table(name, t)
     local bad = mkopts({ session_prio_table = t })
     eq("invalid table falls back to derived: " .. name, #bad._sp_table, 6)   -- derived default has 6 buckets
@@ -139,9 +212,9 @@ invalid_table("not a table", 42)
 -- == numeric validation fallback ==
 print("== numeric validation ==")
 local bad1 = mkopts({ session_prio_r_new = 0 })
-eq("r_new=0 -> default 0.85", bad1.session_prio_r_new, 0.85)
+eq("r_new=0 -> default 0.9", bad1.session_prio_r_new, 0.9)
 local bad2 = mkopts({ session_prio_r_new = 1.5 })
-eq("r_new=1.5 -> default", bad2.session_prio_r_new, 0.85)
+eq("r_new=1.5 -> default", bad2.session_prio_r_new, 0.9)
 local bad3 = mkopts({ session_prio_severe = 1 })
 eq("severe=1 -> default 1.5", bad3.session_prio_severe, 1.5)
 local bad4 = mkopts({ session_prio_full_turn = 1 })
@@ -236,9 +309,9 @@ eq("whitespace usage falls back to full scan (ctok)", c10, 4)
 
 -- == pure entry points backing the factory path (derive_table / validate_table) ==
 print("== pure entry points ==")
-local dt = sp.derive_table(0.85, 1.5, 32)
+local dt = sp.derive_table(0.9, 1.5, 32)
 eq("derive_table matches validate_opts (bucket count)", #dt, 6)
-eq("derive_table share@2", dt[2].share, 0.88)
+eq("derive_table share@2", dt[2].share, 0.92)
 truthy("validate_table valid -> list", sp.validate_table({ { min_turn = 1, share = 0.5, tol = 1 } }))
 eq("validate_table invalid -> nil", sp.validate_table({ { min_turn = 2, share = 0.5, tol = 1 } }), nil)
 

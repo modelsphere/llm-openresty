@@ -102,6 +102,7 @@ M.DEFAULTS = {
     session_prio_release       = session_prio.DEFAULTS.release,
     session_prio_warn_frac     = session_prio.DEFAULTS.warn_frac,
     session_prio_t1_probes     = session_prio.DEFAULTS.t1_probes,
+    session_prio_turn_offset   = session_prio.DEFAULTS.turn_offset,
 }
 function M.default_of(key)
     local d = M.DEFAULTS[key]

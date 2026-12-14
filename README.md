@@ -177,10 +177,17 @@ session to the provider that served it, so a 429 on turn N loses the whole sessi
 and its KV cache, and the prefix-cache hit rate drops. The gateway marks requests
 with `x-phanrouter-session: {"session_id":"...","turn":N}`. With `session_prio = true`
 on a route, the three rejection gates grade by turn bucket (1 / 2-3 / 4-7 / ... up to
-`session_prio_full_turn`, default 32):
+`session_prio_full_turn`, default 32). Every turn above 1 is bucketed as turn +
+`session_prio_turn_offset` (default 5; 0 buckets the raw turn); turn 1 never is. A
+session that came back once is very likely to continue (continuation probability
+jumps at turn 2 and then plateaus), so with the default offset turn 2 already gets
+the 4-7 bucket and turns 3-10 the 8-15 bucket, while turn 1's ceiling, and with it
+how many new sessions get shed, is unchanged. The shifted turn picks the whole
+bucket row: share, tolerance, counters and the 429 `turn_bucket` all follow it, and
+`/_session_status` lists the real turns each bucket covers (`turns=`):
 
 - **Concurrency**: the ceiling scales by the bucket's `share` (`session_prio_r_new`,
-  default 0.85, rising to 1.0 at full warmth), so under load turn 1 is turned away
+  default 0.9, rising to 1.0 at full warmth), so under load turn 1 is turned away
   first while a warm session still fits.
 - **TTFT**: an EWMA at or above `threshold x session_prio_severe` (default 1.5) is a
   hard trip and rejects every bucket; between `threshold x tol(bucket)` and that, a
@@ -201,7 +208,9 @@ Requests without a usable header (missing, malformed, `turn` not an integer from
 but counted separately (`bnohdr:*`), with a rate-limited WARN when their share of a
 minute exceeds `session_prio_warn_frac` (default 0.2). A route can also replace the
 whole bucket table with `session_prio_table = { {min_turn, share, tol}, ... }` (first
-`min_turn` 1, strictly ascending).
+`min_turn` 1, strictly ascending); the turn offset applies to it as well. Note that
+a table cannot be set through a ModelRoute: autoconfig passes it as a string, which
+fails validation and falls back to the derived table.
 
 The adaptive-cc controller and the TTFT/TPS EWMA measurement are unchanged: the
 SLO guard itself is not touched. One interaction to know about: on an
@@ -221,19 +230,19 @@ is that the concurrency gate admits while in-flight is under
 `limit x rt_limit_factor x share`, so a bucket can fill the pool up to
 `ceil(limit x rt_limit_factor x share)` requests; the table below assumes the
 default `rt_limit_factor = 1`. With the default shares
-0.85/0.88/0.91/0.94/0.97/1.0 that means:
+0.90/0.92/0.94/0.96/0.98/1.0 that means:
 
 | `limit` | ceilings per bucket (`ceil(limit x share)`, `rt_limit_factor = 1`) |
 |---|---|
-| 6 | 6, 6, 6, 6, 6, 6 |
-| 7 | 6, 7, 7, 7, 7, 7 |
-| 10 | 9, 9, 10, 10, 10, 10 |
-| 20 | 17, 18, 19, 19, 20, 20 |
+| 9 | 9, 9, 9, 9, 9, 9 |
+| 10 | 9, 10, 10, 10, 10, 10 |
+| 12 | 11, 12, 12, 12, 12, 12 |
+| 20 | 18, 19, 19, 20, 20, 20 |
 
-At `limit = 6` the grading disappears entirely — every bucket admits the same six
-requests — and turn 1 is only first separated from the rest at `limit >= 7` (the
-criterion is `limit x (1 - r_new) >= 1`). Even at modest sizes the buckets tie in
-pairs. The fix for a small pool is to *lower* `session_prio_r_new`, or supply a
+Up to `limit = 9` the concurrency grading disappears entirely — every bucket admits
+the same requests — and turn 1 is only first separated from the rest at
+`limit >= 10` (the criterion is `limit x (1 - r_new) >= 1`). Even at modest sizes the
+warm buckets tie. The fix for a small pool is to *lower* `session_prio_r_new`, or supply a
 `session_prio_table` with wider share gaps, so the gaps survive the `ceil`. Note
 also that under adaptive concurrency the limit itself is a float that moves over
 time, so the effective number of distinct ceilings moves with it.
