@@ -118,6 +118,8 @@ M.DIRECTIVES = {
     detail = "TTFT/TPS EWMA past threshold x severe (or below threshold / severe) is a hard trip: every request is rejected regardless of bucket (turn 2+ and no-header requests may still take a probe slot). Must be over 1." },
   { hidden = true, key = "session_prio_full_turn", label = "Full-turn mark", group = "Session priority", kind = "number",
     detail = "Turn at and beyond which a session counts as fully warm: full concurrency share and full EWMA tolerance. Bucket bounds double 1, 2, 4, ... up to this mark. Must be an integer of at least 2." },
+  { hidden = true, key = "session_prio_turn_offset", label = "Warm-turn offset", group = "Session priority", kind = "number",
+    detail = "Every turn above 1 is bucketed as turn + this offset; turn 1 never is. A session that came back once is very likely to continue, so this moves warm traffic up the share/tolerance curve without lowering turn 1's ceiling (no extra new sessions are shed). Counters and the 429 turn_bucket follow the shifted bucket; /_session_status lists the real turns each bucket covers. 0 buckets the raw turn. Must be an integer of at least 0; anything else is logged and the default stands." },
   { hidden = true, key = "session_prio_release", label = "Release fraction", group = "Session priority", kind = "number",
     detail = "Once TTFT has tripped, the turn-1 bucket stays rejected until the EWMA falls under threshold x this fraction (or expires). Hysteresis keeps a borderline pool from flapping new sessions in and out. Must be over 0 and under 1." },
   { hidden = true, key = "session_prio_warn_frac", label = "No-header warn fraction", group = "Session priority", kind = "number",

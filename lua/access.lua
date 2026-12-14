@@ -118,7 +118,8 @@ function _G.do_route(opts)
     if sp_on then
         local info = ngx.ctx.phan_session
         if info then
-            sp_bucket = session_prio.bucket_of(opts._sp_table, info.turn)
+            sp_bucket = session_prio.bucket_of(opts._sp_table, info.turn,
+                opts.session_prio_turn_offset)
         else
             sp_bucket = "nohdr"      -- missing/invalid header: warm (top bucket) policy, own counters
         end

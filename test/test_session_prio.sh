@@ -7,8 +7,10 @@
 # Coverage:
 #   S1  feature off: byte-identical (no turn_bucket in bodies, header ignored,
 #       zero counters)
-#   S2  concurrency share grading, pool of 20 (per-peer 10 x 2): at rt_sum=17
-#       turn1 429 vs turn8/turn40 200; at rt_sum=19 turn8 429 vs turn40 200
+#   S2  concurrency share grading on the DEFAULT curve (r_new 0.9, turn
+#       offset 5), pool of 20 (per-peer 10 x 2): at rt_sum~18 turn1 429 vs
+#       turn8/turn40 200; at rt_sum=19 turn2 (shifted to 7 -> bucket 4) 429
+#       with turn_bucket:4 vs turn40 200
 #   S3  TTFT soft zone: turn1 429 from the EWMA alone; turn8 (tol bar 520 >
 #       EWMA 500) always 200 with no probe spent; turn2 (bar 440) spends the
 #       probe budget then 429s
@@ -26,6 +28,8 @@
 #   S10 runtime toggle off restores today's behaviour
 #   S12 hold band on the DEFAULT t1 budget: turn 1 gets no probe without a trip
 #   S13 unknown model on a peers_by_model route: 400, no session_stat keys minted
+#   S14 turn offset in /_session_status: turn_offset field, real turn range per
+#       bucket (turns=), and an offset-0 route keeps raw-turn bucketing
 #   S11 turn-1 probe budget: N turn-1 passes per window on its own counter,
 #       0 passes once a warm probe opened a slot that window, reset next window
 #
@@ -122,8 +126,10 @@ http {
                                                   session_prio_release=0.6}) end)
     -- spm: S13, a peers_by_model route with the feature on. An unknown model
     -- must 400 without minting session_stat keys (the keys carry the model).
+    -- S14: turn offset 0 here, so raw-turn bucketing stays covered end to end.
     _G.register_route("spm", function() return R({peers_by_model={["sp-model-a"]=mk}, default_max=10,
-                                                  session_prio=true, adaptive_cc=false}) end)
+                                                  session_prio=true, adaptive_cc=false,
+                                                  session_prio_turn_offset=0}) end)
   }
   server { listen 19100; server_name _; set $routed_session_id "-"; set $routed_source "-"; set $routed_mode "-"; set $routed_peer "-"; set $routed_dict "";
     location /v1/ { access_by_lua_block { _G.do_route(_G.__route_opts.off) } body_filter_by_lua_block { _G.bodylog_filter_chunk() } proxy_next_upstream error timeout http_502 http_503 non_idempotent; proxy_pass http://vllm_backends; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 3600s; log_by_lua_block { _G.do_log_release(_G.__route_opts.off) } }
@@ -147,6 +153,7 @@ http {
     location = /_ttft_status { content_by_lua_block { _G.dbg_ttft_status(_G.__route_opts.tpx) } }
     location = /_session_status { content_by_lua_block { _G.dbg_session_status(_G.__route_opts.tpx) } } }
   server { listen 19106; server_name _; set $routed_session_id "-"; set $routed_source "-"; set $routed_mode "-"; set $routed_peer "-"; set $routed_dict "";
+    location = /_session_status { content_by_lua_block { _G.dbg_session_status(_G.__route_opts.spm) } }
     location /v1/ { access_by_lua_block { _G.do_route(_G.__route_opts.spm) } body_filter_by_lua_block { _G.bodylog_filter_chunk() } proxy_next_upstream error timeout http_502 http_503 non_idempotent; proxy_pass http://vllm_backends; proxy_http_version 1.1; proxy_buffering off; proxy_read_timeout 3600s; log_by_lua_block { _G.do_log_release(_G.__route_opts.spm) } }
     # test-only: count session_stat keys containing ?m=<substring>
     location = /_t_keys { content_by_lua_block {
@@ -222,29 +229,32 @@ case "$b0" in
 esac
 
 echo "########## S2 concurrency share grading (pool of 20) ##########"
-# turn1 share 0.85 -> ceiling 17; turn8 0.94 -> 18.8; turn40 1.0 -> 20.
+# Default curve: shares 0.90/0.92/0.94/0.96/0.98/1.0 at buckets 1/2/4/8/16/32,
+# turns > 1 shifted by +5. turn1 -> 18; turn8 (13 -> b8) 0.96 -> 19.2;
+# turn2 (7 -> b4) 0.94 -> 18.8; turn40 1.0 -> 20.
 # Turn-50 holders also fill the TTFT EWMA (5s prefills -> overflow bucket
 # 2400), so the TTFT gate is on a hard trip through S2: warm turns reject at
 # best after probes; turn1 rejects on BOTH gates, which is exactly the
 # grading being asserted (turn1 harder than warm).
 expire
-hold $SP 18 1                                    # rt_sum ~= 17
+hold $SP 19 1                                    # rt_sum in [18, 19.2)
 s2a1=$(fire $SP 50 1); s2a8=$(fire $SP 50 8); s2a40=$(fire $SP 50 40)
 drain
 { [ "$s2a1" = "429" ] && [ "$s2a8" = "200" ] && [ "$s2a40" = "200" ]; } \
-  && ok "S2a rt_sum=17: turn1 429, turn8/turn40 200 (share gate live)" \
+  && ok "S2a rt_sum~18: turn1 429, turn8/turn40 200 (share gate live)" \
   || no "S2a t1=$s2a1 t8=$s2a8 t40=$s2a40 (want 429/200/200)"
 s2b0=$(sum $SP rej_conc)
 [ "${s2b0%.*}" -ge 1 ] && ok "S2b rej_conc moved ($s2b0)" || no "S2b rej_conc=$s2b0"
 # the 429 body ends with the turn_bucket field -- assert on a CONCURRENCY 429
-# (the holders' TTFT fills the EWMA, so warm turns may also hard-trip; turn8
-# is asserted on its concurrency body, which names its own gate).
+# (the holders' TTFT fills the EWMA, so warm turns may also hard-trip; turn2
+# is asserted on its concurrency body, which names its own gate). turn 2 is
+# shifted to 7, so the body names bucket 4, not 2: the offset picks the row.
 hold $SP 19 1                                    # rt_sum ~= 19
-b2=$(body429 $SP 50 'x-phanrouter-session: {"session_id":"s-2c","turn":8}')
+b2=$(body429 $SP 50 'x-phanrouter-session: {"session_id":"s-2c","turn":2}')
 s2c40=$(fire $SP 50 40 c2)
 drain
 case "$b2" in
-  *'"concurrency limit exceeded"'*'"turn_bucket":8}'*) ok "S2c turn8 concurrency 429 ends with turn_bucket:8" ;;
+  *'"concurrency limit exceeded"'*'"turn_bucket":4}'*) ok "S2c turn2 concurrency 429 ends with turn_bucket:4 (offset)" ;;
   *) no "S2c body=$(echo "$b2"|head -c 220)" ;;
 esac
 [ "$s2c40" = "200" ] && ok "S2d rt_sum=19: turn40 (full share) still 200" || no "S2d t40=$s2c40"
@@ -338,11 +348,12 @@ echo "########## S8 token accounting with cached_tokens ##########"
 expire
 # No holders needed: the assertion is pure log-phase accounting. TPS is on
 # for spc (its threshold is set; the AIMD default applies too), so the tail
-# exists. Two measured requests, distinct buckets.
+# exists. Two measured requests, distinct buckets: turn 1 -> bucket 1, turn 2
+# -> (2+5=7) bucket 4, so the bucket-4 delta also pins the offset in counters.
 # before/after deltas: earlier sections may already have served turn-keyed
 # requests on this route, so take deltas rather than absolutes.
 pt1_0=$(bs $SPC 1 ptok); ct1_0=$(bs $SPC 1 ctok); pt4_0=$(bs $SPC 4 ptok)
-fire $SPC 50 1 s8 >/dev/null; fire $SPC 50 4 s8 >/dev/null
+fire $SPC 50 1 s8 >/dev/null; fire $SPC 50 2 s8 >/dev/null
 sleep 2   # let the log phases land
 pt1_1=$(bs $SPC 1 ptok); ct1_1=$(bs $SPC 1 ctok); pt4_1=$(bs $SPC 4 ptok)
 ok8a=0
@@ -519,6 +530,30 @@ c13k=$(fm sp-model-a k)
 k13k=$(curl -s "$SPM/_t_keys?m=:sp-model-a:hdr:ok")
 { [ "$c13k" = "200" ] && [ "${k13k:-0}" -ge 1 ]; } \
   && ok "S13b known model: 200 and its hdr:ok key exists" || no "S13b code=$c13k keys=$k13k"
+
+echo "########## S14 turn offset in /_session_status ##########"
+# sp runs on the default offset (5): each bucket lists the REAL turns it serves.
+# Bucket 2 is unreachable (turn 2 already lands on 7), so it reads turns=none.
+s14=$(spj $SP)
+python3 - "$s14" <<'PY' && ok "S14a sp: turn_offset=5, turns= 1 / none / 2 / 3-10 / 11-26 / 27+" || no "S14a $(echo "$s14"|head -c 400)"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["turn_offset"] == 5, d.get("turn_offset")
+got = [e.split("turns=")[1] for e in d["effective_table"]]
+assert got == ["1", "none", "2", "3-10", "11-26", "27+"], got
+PY
+# spm runs with offset 0: raw-turn ranges, and S13b's turn-3 request counted
+# under bucket 2 (with the default offset it would have gone to bucket 8).
+s14m=$(curl -s "$SPM/_session_status")
+python3 - "$s14m" <<'PY' && ok "S14b spm offset 0: raw ranges, turn 3 admitted under bucket 2" || no "S14b $(echo "$s14m"|head -c 400)"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["turn_offset"] == 0, d.get("turn_offset")
+got = [e.split("turns=")[1] for e in d["effective_table"]]
+assert got == ["1", "2-3", "4-7", "8-15", "16-31", "32+"], got
+b = d["pools"][0]["buckets"]
+assert b["2"]["admit"] >= 1 and b["8"]["admit"] == 0, (b["2"]["admit"], b["8"]["admit"])
+PY
 
 echo
 echo "########## PASS=$P FAIL=$F ##########"

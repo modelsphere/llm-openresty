@@ -1329,8 +1329,15 @@ function _G.dbg_session_status(opts)
     ngx.header["Content-Type"] = "application/json"
     local tbl = opts._sp_table or {}
     local eff = {}
-    for _, b in ipairs(tbl) do
-        eff[#eff + 1] = string.format(">=%d share=%.3f tol=%.3f", b.min_turn, b.share, b.tol)
+    local offset = opts.session_prio_turn_offset
+    for i, b in ipairs(tbl) do
+        -- turns= is the real (un-offset) turn range the bucket serves; "none"
+        -- when the offset skips it.
+        local lo, hi = session_prio.raw_turn_range(tbl, i, offset)
+        local turns = not lo and "none" or (hi == nil and (lo .. "+"))
+            or (lo == hi and tostring(lo)) or (lo .. "-" .. hi)
+        eff[#eff + 1] = string.format(">=%d share=%.3f tol=%.3f turns=%s",
+            b.min_turn, b.share, b.tol, turns)
     end
     local d = ngx.shared.session_stat
     local now_min = math.floor(ngx.time() / 60)
@@ -1407,6 +1414,7 @@ function _G.dbg_session_status(opts)
         r_new           = opts.session_prio_r_new,
         severe          = opts.session_prio_severe,
         full_turn       = opts.session_prio_full_turn,
+        turn_offset     = offset,
         release         = opts.session_prio_release,
         warn_frac       = opts.session_prio_warn_frac,
         effective_table = eff,
