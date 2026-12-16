@@ -292,10 +292,95 @@ type respFields struct {
 	toolCalls    []any
 	stopReason   string // Anthropic
 	errorObj     any
+	// dropped: the body held something this extractor does not understand (an unknown
+	// /v1/responses output item type, or an unknown content type inside a message), or it
+	// never reached a terminal frame. The extracted fields are then incomplete, so the
+	// caller keeps the raw body as well. A future upstream type costs one oversized record;
+	// it does not vanish.
+	dropped bool
+	// sawResponsesEvent / sawTerminalResponse: whether this body is /v1/responses shaped at
+	// all, and whether it ever reached completed / incomplete / failed / cancelled.
+	sawResponsesEvent   bool
+	sawTerminalResponse bool
 }
 
-// extractFromObj: OpenAI chat / OpenAI completions(legacy) / Anthropic messages 通用抽取
+// maxExtractDepth bounds the recursion extractFromObj does into nested payloads
+// (/v1/responses wraps everything under "response", whose output[] items are
+// themselves objects). Upstream bodies are not trusted to be well shaped, so an
+// arbitrarily nested one must not be able to blow the stack.
+const maxExtractDepth = 8
+
+// terminalResponseStatus: the Responses API's response.status, if it is one of the states a
+// response ends in. A stream also carries "queued" and "in_progress", and those frames must
+// not be read as results.
+func terminalResponseStatus(r map[string]any) (string, bool) {
+	switch st, _ := r["status"].(string); st {
+	case "completed", "incomplete", "failed", "cancelled":
+		return st, true
+	}
+	return "", false
+}
+
+// setFinishFromResponseStatus: this shape has no finish_reason. A terminal response.status
+// is the nearest equivalent, and without it the status<400 path in assembleEntry cannot tell
+// a finished stream from an unparsable one. Non-terminal values are deliberately not
+// recorded: a stream opens with response.created carrying "in_progress", which would pin the
+// entry to a value the completed frame then could not correct.
+func setFinishFromResponseStatus(r map[string]any, rf *respFields) {
+	if st, ok := terminalResponseStatus(r); ok {
+		rf.finishReason = st
+		rf.sawTerminalResponse = true
+	}
+}
+
+// mapsOf: the object entries of a JSON array field, skipping anything that is not an
+// object. Returns nil for a missing field or one of another type.
+func mapsOf(v any) []map[string]any {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(arr))
+	for _, e := range arr {
+		if m, _ := e.(map[string]any); m != nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// responsesToolCall: map a /v1/responses function_call item onto the OpenAI chat tool_call
+// shape, so every consumer of resp_meta.tool_calls keeps working unchanged. The index is
+// set explicitly because reassembleToolCalls gives index-less fragments descending
+// synthetic ones and then sorts ascending, which would reverse the calls.
+func responsesToolCall(im map[string]any, n int) map[string]any {
+	fn := map[string]any{}
+	if s, ok := im["name"].(string); ok {
+		fn["name"] = s
+	}
+	if s, ok := im["arguments"].(string); ok {
+		fn["arguments"] = s
+	}
+	tc := map[string]any{"type": "function", "function": fn, "index": float64(n)}
+	// call_id is the handle the client echoes back in the next turn; id is the item's own.
+	if s, ok := im["call_id"].(string); ok && s != "" {
+		tc["id"] = s
+	} else if s, ok := im["id"].(string); ok && s != "" {
+		tc["id"] = s
+	}
+	return tc
+}
+
+// extractFromObj: OpenAI chat / OpenAI completions(legacy) / OpenAI Responses /
+// Anthropic messages 通用抽取
 func extractFromObj(obj map[string]any, rf *respFields) {
+	extractFromObjDepth(obj, rf, 0)
+}
+
+func extractFromObjDepth(obj map[string]any, rf *respFields, depth int) {
+	if depth > maxExtractDepth {
+		return
+	}
 	if choices, ok := obj["choices"].([]any); ok {
 		for _, c := range choices {
 			cm, _ := c.(map[string]any)
@@ -376,6 +461,22 @@ func extractFromObj(obj map[string]any, rf *respFields) {
 			rf.stopReason = sr
 		}
 	}
+	// OpenAI Responses API streaming: "delta" is a STRING here, not an object, so the
+	// Anthropic assertion above skips these frames without a word. Which bucket the text
+	// belongs to is carried by "type" alone -- an unknown *.delta is left out rather than
+	// guessed, because function_call_arguments.delta is also a string and appending it to
+	// the assistant text would silently corrupt the recorded reply.
+	if s, ok := obj["delta"].(string); ok && s != "" {
+		switch t, _ := obj["type"].(string); t {
+		case "response.output_text.delta":
+			rf.parts = append(rf.parts, s)
+		case "response.refusal.delta":
+			// A refusal is the reply, so it belongs in the content, not in a side field.
+			rf.parts = append(rf.parts, s)
+		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+			rf.reasoning = append(rf.reasoning, s)
+		}
+	}
 	// Anthropic /v1/messages 流式 content_block_start.content_block 初始内容
 	if cb, ok := obj["content_block"].(map[string]any); ok {
 		if s, ok := cb["text"].(string); ok && s != "" {
@@ -402,6 +503,117 @@ func extractFromObj(obj map[string]any, rf *respFields) {
 			if t, _ := bm["type"].(string); t == "tool_use" {
 				rf.toolCalls = append(rf.toolCalls, bm)
 			}
+		}
+	}
+	// OpenAI Responses API (/v1/responses): on the response.completed frame -- and in the
+	// whole non-streaming body -- usage, model, id and the output text all sit ONE LEVEL
+	// DEEPER, under "response". Reading only the top level recorded no token counts at all
+	// for this traffic, while nothing errored (issue #41). Recurse so every reader below
+	// sees the same fields it would for a chat completion.
+	if t, _ := obj["type"].(string); strings.HasPrefix(t, "response.") {
+		rf.sawResponsesEvent = true
+	}
+	if r, ok := obj["response"].(map[string]any); ok && r != nil {
+		rf.sawResponsesEvent = true
+		extractFromObjDepth(r, rf, depth+1)
+		setFinishFromResponseStatus(r, rf)
+	}
+	// Non-streaming /v1/responses has no "response" wrapper: the body IS the response
+	// object, with status at the top level. Guarded on object=="response" so a "status"
+	// that means something else in another shape is not read as a finish reason.
+	if o, _ := obj["object"].(string); o == "response" {
+		rf.sawResponsesEvent = true
+		setFinishFromResponseStatus(obj, rf)
+	}
+	// Responses API output[]: the items are TYPED, and walking them generically gets all
+	// three kinds wrong. A reasoning item's content[] entries are type "reasoning_text", so
+	// a type-blind reader files the thinking as assistant text. A function_call item has no
+	// text at all, so it contributes nothing and the call is lost -- worse than before,
+	// since a tool-only reply used to extract nothing and be kept verbatim by the raw-body
+	// fallback. And on a stream the message item merely repeats what the deltas already
+	// spelled, doubling every recorded reply. Dispatch on item.type; take nothing from a
+	// type we do not know.
+	//
+	// Read ONLY from a terminal response object. obj["response"] is present on
+	// response.created and response.in_progress as well, and taking output[] from those
+	// hands reassembleToolCalls a second copy of the same function_call, whose arguments it
+	// CONCATENATES -- yielding {"city":"SG"}{"city":"SG"}, invalid JSON, with nothing
+	// reported. Gating on the terminal status covers the reply text by the same rule, rather
+	// than relying on parts being empty.
+	if out, ok := obj["output"].([]any); ok {
+		if _, isTerminal := terminalResponseStatus(obj); !isTerminal {
+			out = nil
+		}
+		var text, think []string
+		nFn := 0
+		for _, item := range out {
+			im, _ := item.(map[string]any)
+			if im == nil {
+				continue
+			}
+			switch t, _ := im["type"].(string); t {
+			case "message":
+				for _, c := range mapsOf(im["content"]) {
+					switch ct, _ := c["type"].(string); ct {
+					case "output_text":
+						if s, ok := c["text"].(string); ok && s != "" {
+							text = append(text, s)
+						}
+					case "refusal":
+						// A refusal IS the reply to this request, and its text sits in
+						// .refusal, not .text.
+						if s, ok := c["refusal"].(string); ok && s != "" {
+							text = append(text, s)
+						}
+					default:
+						rf.dropped = true
+					}
+				}
+			case "reasoning":
+				// content[] holds reasoning_text; summary[] holds summary_text. Either may be
+				// the only one present depending on the reasoning.summary request option.
+				for _, key := range []string{"content", "summary"} {
+					for _, c := range mapsOf(im[key]) {
+						if s, ok := c["text"].(string); ok && s != "" {
+							think = append(think, s)
+						}
+					}
+				}
+			case "function_call":
+				rf.toolCalls = append(rf.toolCalls, responsesToolCall(im, nFn))
+				nFn++
+			case "custom_tool_call":
+				// Observed in real agent traffic. Same as a function_call except the payload
+				// field is "input" rather than "arguments"; mapped so these records keep the
+				// call instead of falling back to storing megabytes of raw wire.
+				tc := responsesToolCall(im, nFn)
+				if fn, ok := tc["function"].(map[string]any); ok {
+					if _, has := fn["arguments"]; !has {
+						if s, ok := im["input"].(string); ok {
+							fn["arguments"] = s
+						}
+					}
+					if _, has := fn["name"]; !has {
+						rf.dropped = true // not the shape we expected; keep the body as well
+					}
+				}
+				rf.toolCalls = append(rf.toolCalls, tc)
+				nFn++
+			default:
+				// Hosted tools and modalities we cannot parse: web_search_call, mcp_call,
+				// custom_tool_call, output_audio, ... Flagging is what keeps a type added
+				// upstream tomorrow from disappearing silently today.
+				rf.dropped = true
+			}
+		}
+		// The wire spells the reply twice on a stream: once as deltas, once here. Use this
+		// copy only when the deltas gave us nothing -- which is always true of a
+		// non-streaming body, where output[] is the only copy there is.
+		if len(rf.parts) == 0 {
+			rf.parts = append(rf.parts, text...)
+		}
+		if len(rf.reasoning) == 0 {
+			rf.reasoning = append(rf.reasoning, think...)
 		}
 	}
 	if u, ok := obj["usage"].(map[string]any); ok && u != nil {
@@ -434,6 +646,7 @@ func extractResp(s string) respFields {
 	if err := json.Unmarshal([]byte(s), &whole); err == nil {
 		extractFromObj(whole, &rf)
 		if len(rf.parts) > 0 || len(rf.reasoning) > 0 || rf.errorObj != nil {
+			finishResponsesScan(&rf)
 			return rf
 		}
 	}
@@ -452,7 +665,19 @@ func extractResp(s string) respFields {
 		}
 		extractFromObj(obj, &rf)
 	}
+	finishResponsesScan(&rf)
 	return rf
+}
+
+// finishResponsesScan: a /v1/responses body that never reached a terminal frame is
+// incomplete no matter what was pulled out of it. The completed frame is the only one
+// carrying usage and it is also the LAST, so a capture cut short loses exactly that -- while
+// the deltas before it still yield text, which would otherwise make the record look whole.
+// Flag it, so the raw body is kept alongside whatever was extracted.
+func finishResponsesScan(rf *respFields) {
+	if rf.sawResponsesEvent && !rf.sawTerminalResponse {
+		rf.dropped = true
+	}
 }
 
 // reassembleToolCalls: SSE 流式把同一个 tool_call 切成多个 delta（按 index 共享）。
@@ -722,13 +947,23 @@ func assembleEntry(metaJSON, req, resp []byte, sourceAddr string) (map[string]an
 		} else {
 			rf := extractResp(string(resp))
 			content := strings.Join(rf.parts, "")
-			if content == "" && len(rf.reasoning) == 0 && rf.errorObj == nil && rf.finishReason == "" {
-				// 抽不出任何东西，原文兜底（不丢数据）
+			nothingExtracted := content == "" && len(rf.reasoning) == 0 && rf.errorObj == nil && rf.finishReason == ""
+			if nothingExtracted || rf.dropped {
+				// 抽不出任何东西（或只抽到了一部分），原文兜底（不丢数据）
 				if utf8.Valid(resp) {
 					m["resp_body"] = string(resp)
 				} else {
 					m["resp_body"] = base64.StdEncoding.EncodeToString(resp)
 					m["resp_body_b64"] = true
+				}
+				// ...but attach resp_meta here too. This branch used to drop it, so a usage
+				// parsed correctly was still thrown away and resp_meta came out absent rather
+				// than empty (issue #41). Narrowing the guard instead would have been wrong:
+				// openresty logs all of location /v1/, and a body that carries usage without
+				// any text -- /v1/embeddings being the common one -- would then have lost the
+				// raw rescue it has today. Keeping both costs one small object per record.
+				if meta := buildRespMeta(rf); meta != nil {
+					m["resp_meta"] = meta
 				}
 			} else {
 				if utf8.ValidString(content) {
@@ -1267,10 +1502,17 @@ func extractUsage(m map[string]any) usageTokens {
 	if au, ok := rm["actual_usage"].(map[string]any); ok {
 		if v, ok := au["prompt_tokens"].(float64); ok { // a number; null or missing = not reported
 			u.actualPrompt, u.hasActualPrompt = int64(v), true
+		} else if v, ok := au["input_tokens"].(float64); ok { // /v1/responses spelling
+			u.actualPrompt, u.hasActualPrompt = int64(v), true
 		}
-		if d, ok := au["prompt_tokens_details"].(map[string]any); ok {
+		for _, k := range []string{"prompt_tokens_details", "input_tokens_details"} {
+			d, ok := au[k].(map[string]any)
+			if !ok {
+				continue
+			}
 			if v, ok := d["cached_tokens"].(float64); ok { // a number; null or missing = not reported
 				u.actualCached, u.hasActualCached = int64(v), true
+				break
 			}
 		}
 	}
@@ -1290,11 +1532,24 @@ func extractUsage(m map[string]any) usageTokens {
 	if u.total == 0 {
 		u.total = u.prompt + u.compl
 	}
+	// /v1/responses spells the detail objects input_tokens_details / output_tokens_details,
+	// with the same cached_tokens / reasoning_tokens leaves. Without these the Responses
+	// traffic reported a 0% prefix-cache hit rate instead of the measured ~83% (issue #41).
 	if d, ok := us["prompt_tokens_details"].(map[string]any); ok {
 		u.cached = getInt64(d["cached_tokens"])
 	}
+	if u.cached == 0 {
+		if d, ok := us["input_tokens_details"].(map[string]any); ok {
+			u.cached = getInt64(d["cached_tokens"])
+		}
+	}
 	if d, ok := us["completion_tokens_details"].(map[string]any); ok {
 		u.reasoning = getInt64(d["reasoning_tokens"])
+	}
+	if u.reasoning == 0 {
+		if d, ok := us["output_tokens_details"].(map[string]any); ok {
+			u.reasoning = getInt64(d["reasoning_tokens"])
+		}
 	}
 	// 兜底：部分后端（sglang Kimi-K2.x）把 reasoning_tokens 放在 usage 顶层，而非
 	// completion_tokens_details 子对象里（实测 resp_meta.usage 形如
