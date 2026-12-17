@@ -172,4 +172,55 @@ for _, n in ipairs({ 1, 2, 5, 13, #measured }) do
     assert(frames == 5, "frame count changed from 5 to " .. frames .. " (n=" .. n .. ")")
 end
 
+-- ---------------------------------------------------------------------------
+-- 11-12. RESPONSES API.
+--
+-- A Responses stream reports usage only in the terminal event (response.completed, or
+-- response.incomplete on a length cut), and that event wraps the whole response object: actual_usage
+-- sits at obj.response.actual_usage, not at the top level and not in choices. Measured on a
+-- production cluster (2026-12): 74 of 74 Responses streams carrying the field had it there.
+local r_usage = '{"input_tokens":4096,"input_tokens_details":{"cached_tokens":2048},'
+             .. '"output_tokens":128,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":4224}'
+local r_actual = '{"input_tokens":4096,"input_tokens_details":{"cached_tokens":3072},'
+              .. '"output_tokens":128,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":4224}'
+local function r_terminal(kind, status)
+    return 'event: ' .. kind .. '\n'
+        .. 'data: {"type":"' .. kind .. '","sequence_number":7,"response":{"id":"resp_1","object":"response",'
+        .. '"status":"' .. status .. '","output":[{"type":"message","role":"assistant","content":'
+        .. '[{"type":"output_text","text":"hi"}]}],"usage":' .. r_usage .. ',"actual_usage":' .. r_actual .. '}}\n\n'
+end
+local r_head = 'event: response.created\n'
+            .. 'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","usage":null}}\n\n'
+            .. 'event: response.output_text.delta\n'
+            .. 'data: {"type":"response.output_text.delta","sequence_number":3,"delta":"\\"actual_usage\\" is a field"}\n\n'
+
+-- 11. Both terminal events, split at every boundary: actual_usage gone, usage intact, the other
+--     events and the event: lines byte-identical.
+for _, term in ipairs({ { "response.completed", "completed" }, { "response.incomplete", "incomplete" } }) do
+    local r_stream = r_head .. r_terminal(term[1], term[2])
+    for _, n in ipairs({ 1, 3, 9, #r_stream }) do
+        local o = run("strip_actual_usage", "text/event-stream", pieces_of(r_stream, n))
+        assert(o:sub(1, #r_head) == r_head, term[1] .. ": earlier events changed (n=" .. n .. ")")
+        assert(not o:find('"actual_usage":', 1, true),
+               term[1] .. ": response.actual_usage survived (n=" .. n .. "): " .. o)
+        assert(o:find("event: " .. term[1] .. "\n", 1, true), "event line lost (n=" .. n .. ")")
+        local last
+        for json in o:gmatch("data: ({[^\n]*})\n") do last = json end
+        local d = assert(cjson.decode(last), "terminal frame no longer valid JSON: " .. tostring(last))
+        assert(d.type == term[1] and d.response.status == term[2])
+        assert(d.response.actual_usage == nil)
+        assert(d.response.usage.input_tokens_details.cached_tokens == 2048, "response.usage damaged")
+        assert(d.response.output[1].content[1].text == "hi", "response.output damaged")
+    end
+end
+
+-- 12. Non-stream Responses reply: the response object is the body, so the field is top level.
+local r_body = '{"id":"resp_2","object":"response","status":"completed","output":[],"usage":'
+            .. r_usage .. ',"actual_usage":' .. r_actual .. '}'
+local ro = assert(cjson.decode((run("strip_actual_usage", "application/json", pieces_of(r_body, 4)))))
+assert(ro.actual_usage == nil and ro.usage.input_tokens_details.cached_tokens == 2048)
+-- a "response" key that is not an object is left alone
+local r_scalar = '{"type":"x","response":"actual_usage"}'
+assert(pp.strip_actual_usage_json(r_scalar) == r_scalar)
+
 print("strip_actual_usage SSE and JSON rewrite: PASS")

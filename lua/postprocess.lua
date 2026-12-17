@@ -48,8 +48,9 @@
 -- handler per route). Global fallback: _G.POSTPROCESS_DEFAULT = "<name>". nil in
 -- both = off. Built-in handlers (bottom of this file):
 --   vllm_format        -- normalize vLLM's response quirks (includes dropping actual_usage)
---   strip_actual_usage -- drop the actual_usage some sglang builds add, at both of the
---                         placements they use: top level, and inside each choice
+--   strip_actual_usage -- drop the actual_usage some sglang builds add, at every placement
+--                         they use: top level, inside each choice, and inside the "response"
+--                         object of a Responses API stream event
 
 local M = {}
 
@@ -398,8 +399,8 @@ M.register("vllm_format", json_rewrite_handler(vllm_rewrite_json))
 
 -- strip_actual_usage: drop the "actual_usage" object some sglang builds add next to "usage" (a second
 -- token count that clients and billing should not see). The bodylog still records it: post-processing
--- runs after bodylog has captured the frame, and the listener reads the field at both placements this
--- function strips. Nothing else is touched. A plain substring test runs first, so a frame without the
+-- runs after bodylog has captured the frame, and the listener reads the field at every placement this
+-- function strips (top level, inside choices[], and inside a Responses event's "response" object). Nothing else is touched. A plain substring test runs first, so a frame without the
 -- field is not decoded at all -- but note which frames DO carry it: the frame with finish_reason, the
 -- trailing usage frame, and, when the client asks for continuous_usage_stats, every content frame.
 local function strip_actual_usage_json(payload)
@@ -426,6 +427,16 @@ local function strip_actual_usage_json(payload)
                 changed = true
             end
         end
+    end
+    -- Responses API stream: the usage-bearing events (response.completed, response.incomplete) wrap
+    -- the whole response object, so actual_usage sits at obj.response.actual_usage. Measured on a
+    -- production cluster (2026-12): every Responses stream that carried it had it there and nowhere
+    -- else. A non-streaming Responses reply is the response object itself, covered by the top-level
+    -- check above.
+    local resp = obj.response
+    if type(resp) == "table" and resp.actual_usage ~= nil then
+        resp.actual_usage = nil
+        changed = true
     end
     -- Re-encoding a payload nothing was removed from would rewrite it for no reason (key order, number
     -- formatting), so an unchanged body goes back byte-identical -- which is also where the needle
