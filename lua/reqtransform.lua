@@ -352,6 +352,13 @@ function M.surgical_normalize(body, req, models)
     return new, n_repl, id_map
 end
 
+-- Endpoints that get stream_options.include_usage injected. It is a Chat Completions field:
+-- /v1/responses always reports usage in response.completed (its stream_options has no such key)
+-- and /v1/messages always reports it in message_start / message_delta, so injecting there adds
+-- an unknown field and nothing else. /v1/completions defines the field too but is left out on
+-- purpose; add it here if that endpoint starts carrying traffic that needs streamed usage.
+M.USAGE_INJECT_URIS = { ["/v1/chat/completions"] = true }
+
 -- inject_usage(surgical):stream 请求补 stream_options.include_usage=true,byte-preserving。
 -- 覆盖情形(caller 已保证 req.stream==true 且 include_usage≠true):
 --   ① so 非 table(无 stream_options / null / 标量):
@@ -564,7 +571,7 @@ function M.prepare_request(opts)
     -- 非 true(false/null/标量)→就地改值。均不重排 key、不掉 prefix cache。
     -- usage_mode: nil=无需 / "surgical"=注入。(2026-07 起不再有 "struct" 分支;唯一 struct 触发是 hoist)
     local usage_mode = nil
-    if usage_on and opts.peers_by_model and req.stream then
+    if usage_on and opts.peers_by_model and req.stream and M.USAGE_INJECT_URIS[ngx.var.uri] then
         local so = req.stream_options
         if type(so) ~= "table" or so.include_usage ~= true then
             usage_mode = "surgical"

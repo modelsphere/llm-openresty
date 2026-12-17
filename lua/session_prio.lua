@@ -280,26 +280,52 @@ function M.count(opts, bucket, what, n) incr(opts, M.ctr_key(opts, bucket, what)
 -- JSON echo), so gmatch keeps the final occurrence. The closing quote in
 -- "prompt_tokens" is load-bearing: without it "prompt_tokens_details" matches.
 -- Returns (ptok, ct); either is nil when absent from the tail.
+-- The caller passes the usage objects captured by tps.usage_feed when there
+-- are any (captured=true: the text holds nothing but usage objects, so it is
+-- scanned whole), else the tail. On the Responses API the prompt count is
+-- input_tokens (cached_tokens sits in input_tokens_details). Anthropic Messages
+-- reports input_tokens WITHOUT the cache: the prompt is input_tokens +
+-- cache_read_input_tokens + cache_creation_input_tokens, and the hit is
+-- cache_read_input_tokens. With neither cache field present, input_tokens is
+-- already the whole prompt.
 -- The TPS tail is ~2 KB and the usage chunk is by contract the LAST chunk, so
 -- anchor on the last literal `"usage":{` with plain finds and only gmatch from
 -- there on. The object brace is part of the anchor so a bare-content mention
 -- like "usage": null (or a string echo) cannot steer the scan; with no
 -- `"usage":{` at all, fall back to the full scan (the old semantics).
 -- Measured at ~21 us for the two full-tail gmatch scans vs ~2 us anchored.
-function M.parse_usage(tail)
+function M.parse_usage(tail, captured)
     if type(tail) ~= "string" then return nil, nil end
-    local pos
-    local i = 1
-    while true do
-        local j = tail:find('"usage":{', i, true)
-        if not j then break end
-        pos = j
-        i = j + 1
+    local scan = tail
+    if not captured then
+        local pos
+        local i = 1
+        while true do
+            local j = tail:find('"usage":{', i, true)
+            if not j then break end
+            pos = j
+            i = j + 1
+        end
+        if pos then scan = tail:sub(pos) end
     end
-    local scan = pos and tail:sub(pos) or tail
     local ptok, ct
     for n in scan:gmatch('"prompt_tokens"%s*:%s*(%d+)') do ptok = tonumber(n) end
     for n in scan:gmatch('"cached_tokens"%s*:%s*(%d+)') do ct = tonumber(n) end
+    if not ptok then   -- Responses API / Anthropic Messages name it input_tokens
+        local inp, cr, cc
+        for n in scan:gmatch('"input_tokens"%s*:%s*(%d+)') do inp = tonumber(n) end
+        for n in scan:gmatch('"cache_read_input_tokens"%s*:%s*(%d+)') do cr = tonumber(n) end
+        for n in scan:gmatch('"cache_creation_input_tokens"%s*:%s*(%d+)') do cc = tonumber(n) end
+        if inp and (cr or cc) then
+            ptok = inp + (cr or 0) + (cc or 0)
+            -- The backend reports caching here, so a missing cache_read means no hit,
+            -- not "unknown": leaving ct nil would drop cold requests from the hit-rate
+            -- denominator (no_cached_field) and overstate the rate.
+            if not ct then ct = cr or 0 end
+        else
+            ptok = inp
+        end
+    end
     return ptok, ct
 end
 

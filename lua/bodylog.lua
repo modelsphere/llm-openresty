@@ -158,12 +158,19 @@ function _G.bodylog_filter_chunk()
             end
         end
     end
-    -- TPS:维护 ~2KB 滚动尾缓冲(usage chunk 永远在流末尾;不在单 chunk 上 find,防 usage 被切到
-    -- 两个 body_filter chunk 边界上漏匹配)。真正 parse completion_tokens 放到 log 阶段(do_log_release)。
+    -- TPS: keep a rolling ~2 KB tail, and capture the usage object itself with
+    -- tps.usage_feed. The tail alone misses Responses API usage, which sits a
+    -- median ~15 KB before the end of the response.completed frame. Both work
+    -- across chunk boundaries; the token counts are parsed at log phase
+    -- (do_log_release). See tps.lua.
     if _tps_on then
         local c = ngx.arg[1]
         if c and #c > 0 then
-            local t = (ngx.ctx.tps_tail or "") .. c
+            local prev = ngx.ctx.tps_tail or ""
+            local t = prev .. c
+            local st = ngx.ctx.tps_usage_st
+            if not st then st = {}; ngx.ctx.tps_usage_st = st end
+            tps.usage_feed(st, t, #prev)
             ngx.ctx.tps_tail = #t > 2048 and t:sub(#t - 2048 + 1) or t
         end
     end

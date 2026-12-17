@@ -80,5 +80,12 @@ local n6, inj6 = rt.surgical_inject_usage(b6, { stream = true })
 eq("case6 标量不追加不动", n6, b6)
 eq("case6 injected=false", inj6, false)
 
+-- case7: only Chat Completions gets the injection. Responses and Anthropic Messages always report
+-- usage on their own and do not define stream_options.include_usage.
+eq("case7 chat/completions injects", rt.USAGE_INJECT_URIS["/v1/chat/completions"], true)
+for _, u in ipairs({ "/v1/responses", "/v1/messages", "/v1/completions", "/v1/models", "/v1/chat/completions/" }) do
+    eq("case7 no injection on " .. u, rt.USAGE_INJECT_URIS[u], nil)
+end
+
 print(string.format("================ surgical_inject_usage 单测: PASS=%d FAIL=%d ================", pass, fail))
 os.exit(fail == 0 and 0 or 1)
