@@ -342,7 +342,10 @@ Hot toggles (bound to 127.0.0.1) change behaviour without a reload:
 
 `/_include_usage_toggle` controls the `stream_options.include_usage=true` injection, which applies to
 streaming `/v1/chat/completions` requests only: `/v1/responses` and `/v1/messages` always report usage
-and do not define that field.
+and do not define that field. `/v1/completions` does define it but is left out on purpose (it carries no
+traffic); add it to `USAGE_INJECT_URIS` in `lua/reqtransform.lua` if that changes. The match is exact and
+safe for path-routed requests: the dispatch server strips the `/<route>` prefix before the route's own
+server sees the request.
 
 **Rate-limit master switch.** One switch turns off all three load-based 429s: concurrency (the
 static pool limit or the adaptive one, including `session_prio`'s per-turn shares), TTFT
