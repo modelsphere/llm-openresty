@@ -310,10 +310,12 @@ func TestResponsesAPIToolOnlyReplyKeepsTheCall(t *testing.T) {
 	}
 }
 
-// openresty logs all of location /v1/, not just the generation endpoints. A body that
-// carries usage but no text -- /v1/embeddings is the common one -- must keep BOTH the raw
-// rescue it has always had and the usage that resp_meta can now carry.
-func TestAssembleEntryEmbeddingsKeepsRawBodyAndUsage(t *testing.T) {
+// openresty logs all of location /v1/, not just the generation endpoints. A body nothing
+// can be extracted from -- /v1/embeddings is the common one -- keeps the raw rescue it has
+// always had and gets NO resp_meta: the monitor aggregator's per-peer TPM and the exporter's
+// unconditional token totals do not filter by URI, so a usage attached here would start
+// feeding embedding tokens into generation numbers (and diluting cache-hit rates).
+func TestAssembleEntryEmbeddingsKeepsRawBodyWithoutUsage(t *testing.T) {
 	body := `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],` +
 		`"model":"bge-m3","usage":{"prompt_tokens":7,"total_tokens":7}}`
 	metaJSON := []byte(`{"ts":"2026-12-16T12:30:00+08:00","method":"POST","uri":"/v1/embeddings","status":200,"rt":0.1}`)
@@ -324,16 +326,11 @@ func TestAssembleEntryEmbeddingsKeepsRawBodyAndUsage(t *testing.T) {
 	if got, _ := m["resp_body"].(string); got != body {
 		t.Errorf("resp_body = %q, want the raw body kept verbatim", got)
 	}
-	rm, ok := m["resp_meta"].(map[string]any)
-	if !ok {
-		t.Fatalf("no resp_meta alongside the raw body: %v", keysOf(m))
+	if rm, ok := m["resp_meta"]; ok {
+		t.Errorf("resp_meta = %v, want none on a body nothing was extracted from", rm)
 	}
-	u, ok := rm["usage"].(map[string]any)
-	if !ok {
-		t.Fatalf("resp_meta has no usage: %v", rm)
-	}
-	if v, _ := u["prompt_tokens"].(float64); v != 7 {
-		t.Errorf("usage.prompt_tokens = %v, want 7", v)
+	if u := cachedUsage(m); u.prompt != 0 || u.total != 0 {
+		t.Errorf("usage = %+v, want zero: embeddings must not count as generation tokens", u)
 	}
 }
 
@@ -506,5 +503,30 @@ func TestResponsesAPIHeadTailCaptureUsesCompletedOutput(t *testing.T) {
 	}
 	if body, _ := m["resp_body"].(string); body != full {
 		t.Errorf("resp_body = %q, want the completed frame's full text %q", body, full)
+	}
+}
+
+// The event type alone marks a response as finished. A backend whose response.completed
+// frame leaves the nested status out must still get its output and usage recorded, not be
+// flagged incomplete and fall back to storing the whole raw stream on every request.
+func TestResponsesAPICompletedFrameWithoutStatus(t *testing.T) {
+	raw := strings.Replace(responsesStream(), `"object":"response","status":"completed",`, `"object":"response",`, 1)
+	if raw == responsesStream() {
+		t.Fatal("fixture did not change: the completed frame no longer spells its status as expected")
+	}
+	metaJSON := []byte(`{"ts":"2026-12-16T12:30:00+08:00","method":"POST","uri":"/v1/responses","status":200,"rt":9.0}`)
+	m, _, err := assembleEntry(metaJSON, []byte(`{"model":"m","input":"hi","stream":true}`), []byte(raw), "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := m["resp_body"].(string); body != "hello" {
+		t.Errorf("resp_body = %q, want the extracted text, not the raw stream", body)
+	}
+	rm, _ := m["resp_meta"].(map[string]any)
+	if fr, _ := rm["finish_reason"].(string); fr != "completed" {
+		t.Errorf("finish_reason = %q, want completed (from the event type)", fr)
+	}
+	if u := extractUsage(m); u.prompt != 10883 || u.cached != 7168 {
+		t.Errorf("usage = %+v, want prompt 10883 cached 7168", u)
 	}
 }

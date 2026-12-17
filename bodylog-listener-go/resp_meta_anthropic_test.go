@@ -93,3 +93,14 @@ func TestChatUsageIgnoresAnthropicCacheKeys(t *testing.T) {
 		t.Errorf("prompt/cached = %d/%d, want 1000/512", u.prompt, u.cached)
 	}
 }
+
+// A null in message_delta's usage means "not reported in this frame". It must not erase
+// the input and cache counts message_start supplied.
+func TestAnthropicDeltaNullsDoNotEraseStartUsage(t *testing.T) {
+	u := anthropicUsageOf(t, anthropicStream(
+		`{"input_tokens":300,"output_tokens":0,"cache_read_input_tokens":700}`,
+		`{"output_tokens":42,"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}`))
+	if u.prompt != 1000 || u.compl != 42 || u.cached != 700 {
+		t.Errorf("got prompt=%d compl=%d cached=%d, want 1000/42/700", u.prompt, u.compl, u.cached)
+	}
+}

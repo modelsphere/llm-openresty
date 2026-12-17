@@ -326,6 +326,14 @@ func terminalResponseStatus(r map[string]any) (string, bool) {
 // a finished stream from an unparsable one. Non-terminal values are deliberately not
 // recorded: a stream opens with response.created carrying "in_progress", which would pin the
 // entry to a value the completed frame then could not correct.
+// terminalEventStatus maps the Responses stream events that end a response to the
+// status their nested response object should carry.
+var terminalEventStatus = map[string]string{
+	"response.completed":  "completed",
+	"response.incomplete": "incomplete",
+	"response.failed":     "failed",
+}
+
 func setFinishFromResponseStatus(r map[string]any, rf *respFields) {
 	if st, ok := terminalResponseStatus(r); ok {
 		rf.finishReason = st
@@ -515,6 +523,14 @@ func extractFromObjDepth(obj map[string]any, rf *respFields, depth int) {
 	}
 	if r, ok := obj["response"].(map[string]any); ok && r != nil {
 		rf.sawResponsesEvent = true
+		// The event type already says the response is finished. Trust it when the nested
+		// object leaves status out, or every record from such a backend would be flagged
+		// incomplete and fall back to storing the whole raw stream.
+		if _, has := r["status"].(string); !has {
+			if st, ok := terminalEventStatus[getString(obj["type"])]; ok {
+				r["status"] = st
+			}
+		}
 		extractFromObjDepth(r, rf, depth+1)
 		setFinishFromResponseStatus(r, rf)
 	}
@@ -637,6 +653,11 @@ func extractFromObjDepth(obj map[string]any, rf *respFields, depth int) {
 		if prev, _ := rf.usage.(map[string]any); prev != nil && obj["type"] == "message_delta" {
 			merged := copyMap(prev)
 			for k, v := range u {
+				// A null in message_delta means "not reported here", not "zero": letting
+				// it through would erase the input / cache counts message_start gave.
+				if v == nil {
+					continue
+				}
 				merged[k] = v
 			}
 			rf.usage = merged
@@ -981,14 +1002,16 @@ func assembleEntry(metaJSON, req, resp []byte, sourceAddr string) (map[string]an
 					m["resp_body"] = base64.StdEncoding.EncodeToString(resp)
 					m["resp_body_b64"] = true
 				}
-				// ...but attach resp_meta here too. This branch used to drop it, so a usage
-				// parsed correctly was still thrown away and resp_meta came out absent rather
-				// than empty (issue #41). Narrowing the guard instead would have been wrong:
-				// openresty logs all of location /v1/, and a body that carries usage without
-				// any text -- /v1/embeddings being the common one -- would then have lost the
-				// raw rescue it has today. Keeping both costs one small object per record.
-				if meta := buildRespMeta(rf); meta != nil {
-					m["resp_meta"] = meta
+				// ...and when the body was only partly understood (a generation reply we
+				// extracted some of), attach resp_meta too. This branch used to drop it, so a
+				// usage parsed correctly was thrown away (issue #41). Only for that case:
+				// openresty logs all of location /v1/, and a body nothing was extracted from
+				// -- /v1/embeddings being the common one -- must not start feeding its tokens
+				// into the generation counters (TPM, prompt/cached totals, hit rates).
+				if rf.dropped {
+					if meta := buildRespMeta(rf); meta != nil {
+						m["resp_meta"] = meta
+					}
 				}
 			} else {
 				if utf8.ValidString(content) {
