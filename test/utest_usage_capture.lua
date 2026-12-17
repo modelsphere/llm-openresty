@@ -34,10 +34,10 @@ local SIZES = { 1, 3, 7, 16, 17, 64, 1000, 4096, 1e9 }
 local function check(label, body, out, ptok, ctok)
     for _, n in ipairs(SIZES) do
         local ctx = feed(body, n)
-        local text = tps.usage_text(ctx)
+        local text, captured = tps.usage_text(ctx)
         local name = label .. " [chunk " .. (n == 1e9 and "whole" or n) .. "]"
         eq(name .. " output", tps.parse_output_tokens(text), out)
-        local p, c = sp.parse_usage(text)
+        local p, c = sp.parse_usage(text, captured)
         eq(name .. " prompt", p, ptok)
         eq(name .. " cached", c, ctok)
     end
@@ -121,6 +121,43 @@ for _, b in ipairs({ chat, sgl, chat_both }) do
         eq("old==new output [" .. n .. "]", tps.parse_output_tokens(tps.usage_text(ctx)), oo)
     end
 end
+
+print("== Anthropic Messages ==")
+-- vLLM and current sglang put input_tokens / cache_read_input_tokens in
+-- message_start.message.usage; message_delta closes with a usage that has only
+-- output_tokens (current sglang) or the full set (vLLM). input_tokens excludes
+-- the cache, so prompt = input + cache_read + cache_creation.
+local function anthropic_stream(start_usage, delta_usage)
+    return table.concat({
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"usage":', start_usage, '}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"', echo_text, '"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":', delta_usage, '}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    })
+end
+check("anthropic sglang-current",
+    anthropic_stream('{"input_tokens":300,"output_tokens":0,"cache_read_input_tokens":700}', '{"output_tokens":42}'),
+    42, 1000, 700)
+check("anthropic vllm",
+    anthropic_stream('{"input_tokens":200,"output_tokens":0,"cache_read_input_tokens":800}',
+                     '{"input_tokens":200,"output_tokens":42,"cache_read_input_tokens":800}'),
+    42, 1000, 800)
+check("anthropic cache creation",
+    anthropic_stream('{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":600,"cache_creation_input_tokens":300}',
+                     '{"output_tokens":42}'),
+    42, 1000, 600)
+check("anthropic sglang-old",   -- message_start sends 0, message_delta the whole prompt, no cache fields
+    anthropic_stream('{"input_tokens":0,"output_tokens":0}', '{"input_tokens":1000,"output_tokens":42}'),
+    42, 1000, nil)
+check("anthropic no cache fields",
+    anthropic_stream('{"input_tokens":1000,"output_tokens":0}', '{"output_tokens":42}'),
+    42, 1000, nil)
+check("anthropic non-stream",
+    '{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"' .. echo_text
+    .. '"}],"stop_reason":"end_turn","usage":{"input_tokens":250,"output_tokens":42,"cache_read_input_tokens":750}}',
+    42, 1000, 750)
 
 print("== no usage ==")
 check("no usage at all", 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n', nil, nil, nil)

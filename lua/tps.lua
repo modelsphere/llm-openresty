@@ -234,7 +234,16 @@ local function usage_try_commit(st)
     local e = usage_balanced_end(p)
     if e then
         local obj = p:sub(1, e)
-        if obj:find('_tokens"%s*:%s*%d') then st[st.pending_kind] = obj end
+        if obj:find('_tokens"%s*:%s*%d') then
+            st[st.pending_kind] = obj
+            -- Anthropic Messages puts input_tokens / cache_read_input_tokens in
+            -- message_start and only output_tokens in the closing message_delta,
+            -- so keep the last usage that reported an input count as well.
+            if st.pending_kind == "usage"
+               and (obj:find('"input_tokens"', 1, true) or obj:find('"prompt_tokens"', 1, true)) then
+                st.usage_in = obj
+            end
+        end
         st.pending = nil
     elseif #p >= USAGE_CAP then
         st.pending = nil   -- never closed within the cap: not a usage object
@@ -297,11 +306,18 @@ end
 -- usage on the wire, and the scan from the last `"usage":{` ran on through it.
 -- Keeping that order leaves session_prio's ptok/ctok (the engine's real
 -- prefix-cache count, not the billed one) as before on Chat Completions.
+-- Returns (text, captured). captured=true means text is only captured usage
+-- objects: the input-bearing one first (when it differs from the last usage),
+-- then the last usage, then actual_usage. Readers take the LAST match of each
+-- field, so later objects win and earlier ones only fill fields they lack.
 function M.usage_text(ctx)
     local st = ctx.tps_usage_st
-    if not st or not (st.usage or st.actual) then return ctx.tps_tail end
-    if st.usage and st.actual then return st.usage .. "," .. st.actual end
-    return st.usage or st.actual
+    if not st or not (st.usage or st.actual) then return ctx.tps_tail, false end
+    local parts = {}
+    if st.usage_in and st.usage_in ~= st.usage then parts[#parts + 1] = st.usage_in end
+    if st.usage then parts[#parts + 1] = st.usage end
+    if st.actual then parts[#parts + 1] = st.actual end
+    return table.concat(parts, ","), true
 end
 
 return M
