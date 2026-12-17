@@ -205,13 +205,13 @@ end
 -- proportional to the response, not to the number of chunks times 2 KB.
 -- Anchor: a raw `"usage"` key followed by `:{` (whitespace allowed). Inside a
 -- JSON string the quotes are escaped (\"usage\"), so text the model wrote can't
--- match. A candidate is committed to st.usage only once its braces balance and
+-- match. A candidate is committed (st.usage / st.actual) only once its braces balance and
 -- it actually holds a *_tokens count: the Responses API also echoes the request
 -- tools, and a tool schema with a property named "usage" is a real JSON object
 -- that must not displace the real usage. The last committed object wins (sglang
 -- sends usage in choices[0] and at the top level; both carry the same counts).
 local USAGE_CAP     = 1024   -- a usage object is ~300 bytes; anything longer is not one
-local USAGE_OVERLAP = 16     -- > #'"usage" :' so a split anchor is re-scanned whole
+local USAGE_OVERLAP = 24     -- > #'"actual_usage" :' so a split anchor is re-scanned whole
 
 local function usage_balanced_end(s)
     local depth = 0
@@ -234,7 +234,7 @@ local function usage_try_commit(st)
     local e = usage_balanced_end(p)
     if e then
         local obj = p:sub(1, e)
-        if obj:find('_tokens"%s*:%s*%d') then st.usage = obj end
+        if obj:find('_tokens"%s*:%s*%d') then st[st.pending_kind] = obj end
         st.pending = nil
     elseif #p >= USAGE_CAP then
         st.pending = nil   -- never closed within the cap: not a usage object
@@ -250,17 +250,27 @@ function M.usage_feed(st, t, nprev)
         st.pending = (st.pending .. t:sub(nprev + 1)):sub(1, USAGE_CAP)
         usage_try_commit(st)
     end
+    -- Anchors: `"usage"` -> st.usage, `"actual_usage"` -> st.actual. Some
+    -- sglang builds send actual_usage right after usage, with the engine's real
+    -- prefix-cache count (usage carries the billed one). Both are found by
+    -- searching for `usage"` and checking what precedes it.
     local i = nprev > USAGE_OVERLAP and (nprev - USAGE_OVERLAP + 1) or 1
     while true do
-        local j = t:find('"usage"', i, true)
+        local j = t:find('usage"', i, true)
         if not j then break end
-        if t:find('^%s*:%s*{', j + 7) then
+        local start, kind
+        if j > 1 and t:sub(j - 1, j - 1) == '"' then
+            start, kind = j - 1, "usage"
+        elseif j > 8 and t:sub(j - 8, j - 1) == '"actual_' then
+            start, kind = j - 8, "actual"
+        end
+        if start and t:find('^%s*:%s*{', j + 6) then
             -- An anchor in the overlap was seen last chunk; starting from it
             -- again rebuilds the same bytes, so a repeat is harmless.
-            st.pending = t:sub(j, j + USAGE_CAP - 1)
+            st.pending, st.pending_kind = t:sub(start, start + USAGE_CAP - 1), kind
             usage_try_commit(st)
         end
-        i = j + 7
+        i = j + 6
     end
 end
 
@@ -281,10 +291,17 @@ function M.parse_output_tokens(text)
     return last_int(text, "completion_tokens") or last_int(text, "output_tokens")
 end
 
--- What the log phase should parse: the captured usage object, else the tail.
+-- What the log phase should parse: the captured usage object(s), else the tail.
+-- actual_usage goes AFTER usage, so the last-match parsers read its values when
+-- it is present. That is what the tail parse always did: actual_usage follows
+-- usage on the wire, and the scan from the last `"usage":{` ran on through it.
+-- Keeping that order leaves session_prio's ptok/ctok (the engine's real
+-- prefix-cache count, not the billed one) as before on Chat Completions.
 function M.usage_text(ctx)
     local st = ctx.tps_usage_st
-    return (st and st.usage) or ctx.tps_tail
+    if not st or not (st.usage or st.actual) then return ctx.tps_tail end
+    if st.usage and st.actual then return st.usage .. "," .. st.actual end
+    return st.usage or st.actual
 end
 
 return M

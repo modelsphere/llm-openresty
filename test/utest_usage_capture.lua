@@ -87,6 +87,41 @@ check("whitespace json", '{"id":"x","usage" : { "prompt_tokens": 5, "completion_
 -- non-stream Responses body
 check("non-stream responses", '{"id":"r","status":"completed",' .. USAGE_R .. ',"output":[{"text":"' .. echo_text .. '"}]}', 321, 1200, 1024)
 
+print("== actual_usage (sglang) ==")
+-- Real shape from production /v1/responses: usage holds the billed cache count,
+-- actual_usage right after it holds the engine's. The tail parse always read
+-- the later one (it scanned from the last "usage":{ to the end), so the capture
+-- must keep doing that: ptok/ctok come from actual_usage, output count agrees.
+local R_BOTH = '"usage":{"input_tokens":69326,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":69120},'
+            .. '"output_tokens":1930,"output_tokens_details":{"reasoning_tokens":861},"total_tokens":71256},'
+            .. '"actual_usage":{"input_tokens":69326,"input_tokens_details":{"cached_tokens":1024,"cache_write_tokens":0},'
+            .. '"output_tokens":1930,"output_tokens_details":{"reasoning_tokens":861},"total_tokens":71256}'
+check("responses usage+actual_usage", responses_stream(R_BOTH), 1930, 69326, 1024)
+local chat_both = table.concat({
+    'data: {"choices":[{"delta":{"content":"', string.rep("b", 3000), '"}}],"usage":null}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":0}},',
+    '"actual_usage":{"prompt_tokens":900,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":512}}}\n\n',
+    'data: [DONE]\n\n',
+})
+check("chat usage+actual_usage", chat_both, 30, 900, 512)
+-- actual_usage alone (no usage object) still counts
+check("actual_usage only", '{"actual_usage":{"prompt_tokens":7,"completion_tokens":17,"prompt_tokens_details":{"cached_tokens":2}}}', 17, 7, 2)
+
+print("== same answer as the tail parse whenever usage is inside the tail ==")
+-- For every chat body above, the old tail-only parse and the new parse must agree.
+for _, b in ipairs({ chat, sgl, chat_both }) do
+    for _, n in ipairs(SIZES) do
+        local ctx = feed(b, n)
+        local op, oc = sp.parse_usage(ctx.tps_tail)
+        local np, nc = sp.parse_usage(tps.usage_text(ctx))
+        local oo = nil
+        for v in ctx.tps_tail:gmatch('"completion_tokens"%s*:%s*(%d+)') do oo = tonumber(v) end
+        eq("old==new ptok [" .. n .. "]", np, op)
+        eq("old==new ctok [" .. n .. "]", nc, oc)
+        eq("old==new output [" .. n .. "]", tps.parse_output_tokens(tps.usage_text(ctx)), oo)
+    end
+end
+
 print("== no usage ==")
 check("no usage at all", 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n', nil, nil, nil)
 check("usage null only", '{"usage":null,"output":[]}', nil, nil, nil)
