@@ -148,6 +148,10 @@ check("anthropic cache creation",
     anthropic_stream('{"input_tokens":100,"output_tokens":0,"cache_read_input_tokens":600,"cache_creation_input_tokens":300}',
                      '{"output_tokens":42}'),
     42, 1000, 600)
+check("anthropic cold: cache_creation only, no cache_read",   -- a miss, counted as 0 cached, not unknown
+    anthropic_stream('{"input_tokens":400,"output_tokens":0,"cache_creation_input_tokens":600}',
+                     '{"output_tokens":42}'),
+    42, 1000, 0)
 check("anthropic sglang-old",   -- message_start sends 0, message_delta the whole prompt, no cache fields
     anthropic_stream('{"input_tokens":0,"output_tokens":0}', '{"input_tokens":1000,"output_tokens":42}'),
     42, 1000, nil)

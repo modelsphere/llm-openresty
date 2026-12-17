@@ -318,7 +318,10 @@ function M.parse_usage(tail, captured)
         for n in scan:gmatch('"cache_creation_input_tokens"%s*:%s*(%d+)') do cc = tonumber(n) end
         if inp and (cr or cc) then
             ptok = inp + (cr or 0) + (cc or 0)
-            if cr and not ct then ct = cr end
+            -- The backend reports caching here, so a missing cache_read means no hit,
+            -- not "unknown": leaving ct nil would drop cold requests from the hit-rate
+            -- denominator (no_cached_field) and overstate the rate.
+            if not ct then ct = cr or 0 end
         else
             ptok = inp
         end
