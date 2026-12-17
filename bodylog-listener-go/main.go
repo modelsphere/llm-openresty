@@ -606,14 +606,18 @@ func extractFromObjDepth(obj map[string]any, rf *respFields, depth int) {
 				rf.dropped = true
 			}
 		}
-		// The wire spells the reply twice on a stream: once as deltas, once here. Use this
-		// copy only when the deltas gave us nothing -- which is always true of a
-		// non-streaming body, where output[] is the only copy there is.
-		if len(rf.parts) == 0 {
-			rf.parts = append(rf.parts, text...)
+		// The wire spells the reply twice on a stream: once as deltas, once here. This
+		// terminal copy is authoritative, so it REPLACES whatever the deltas gave rather
+		// than filling in only when they gave nothing. A long stream is captured as
+		// head + gap marker + tail: the deltas then yield text with the middle missing,
+		// while this frame (last on the wire, so in the tail) still holds all of it.
+		// Keep the deltas only when this copy is empty. A non-streaming body has no
+		// deltas, so output[] is the only copy there is.
+		if len(text) > 0 {
+			rf.parts = text
 		}
-		if len(rf.reasoning) == 0 {
-			rf.reasoning = append(rf.reasoning, think...)
+		if len(think) > 0 {
+			rf.reasoning = think
 		}
 	}
 	if u, ok := obj["usage"].(map[string]any); ok && u != nil {

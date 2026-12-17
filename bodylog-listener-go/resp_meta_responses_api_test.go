@@ -486,3 +486,25 @@ func TestResponsesAPICompleteStreamDoesNotKeepRawBody(t *testing.T) {
 		t.Errorf("resp_body = %q, want the extracted text \"hello\"", body)
 	}
 }
+
+// A long stream is captured as head + gap marker + tail. The deltas on either side of
+// the gap still yield text, but with the middle missing; the completed frame in the tail
+// holds the whole reply. The record must keep the complete copy, not the stitched deltas.
+func TestResponsesAPIHeadTailCaptureUsesCompletedOutput(t *testing.T) {
+	full := "AAAA-middle-ZZZZ"
+	item := `{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"` + full + `","annotations":[]}]}`
+	raw := `data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_cut","object":"response","status":"in_progress","model":"m","output":[]}}` + "\n\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":1,"delta":"AAAA"}` + "\n\n" +
+		"\n[BODYLOG_TRUNCATED 3000000 BYTES MISSING IN MIDDLE]\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":9,"delta":"ZZZZ"}` + "\n\n" +
+		`data: {"type":"response.completed","sequence_number":10,"response":{"id":"resp_cut","object":"response",` +
+		`"status":"completed","model":"m","output":[` + item + `],"usage":` + responsesUsage + `}}` + "\n\n"
+	metaJSON := []byte(`{"ts":"2026-12-16T12:30:00+08:00","method":"POST","uri":"/v1/responses","status":200,"rt":9.0}`)
+	m, _, err := assembleEntry(metaJSON, []byte(`{"model":"m","input":"hi"}`), []byte(raw), "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := m["resp_body"].(string); body != full {
+		t.Errorf("resp_body = %q, want the completed frame's full text %q", body, full)
+	}
+}
