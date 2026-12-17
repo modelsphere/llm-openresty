@@ -235,7 +235,7 @@ func generationRequest(d detailRecord) bool {
 	if err != nil {
 		return false
 	}
-	for _, suffix := range []string{"/v1/chat/completions", "/v1/completions", "/v1/messages", "/generate"} {
+	for _, suffix := range []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/generate"} {
 		if strings.HasSuffix(u.Path, suffix) {
 			return true
 		}
