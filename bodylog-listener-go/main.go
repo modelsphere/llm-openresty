@@ -617,7 +617,7 @@ func extractFromObjDepth(obj map[string]any, rf *respFields, depth int) {
 				nFn++
 			default:
 				// Hosted tools and modalities we cannot parse: web_search_call, mcp_call,
-				// custom_tool_call, output_audio, ... Flagging is what keeps a type added
+				// output_audio, ... Flagging is what keeps a type added
 				// upstream tomorrow from disappearing silently today.
 				rf.dropped = true
 			}
