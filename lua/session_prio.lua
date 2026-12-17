@@ -280,6 +280,9 @@ function M.count(opts, bucket, what, n) incr(opts, M.ctr_key(opts, bucket, what)
 -- JSON echo), so gmatch keeps the final occurrence. The closing quote in
 -- "prompt_tokens" is load-bearing: without it "prompt_tokens_details" matches.
 -- Returns (ptok, ct); either is nil when absent from the tail.
+-- The caller passes the usage object captured by tps.usage_feed when there is
+-- one, else the tail. On the Responses API the prompt count is input_tokens
+-- (cached_tokens sits in input_tokens_details).
 -- The TPS tail is ~2 KB and the usage chunk is by contract the LAST chunk, so
 -- anchor on the last literal `"usage":{` with plain finds and only gmatch from
 -- there on. The object brace is part of the anchor so a bare-content mention
@@ -299,6 +302,9 @@ function M.parse_usage(tail)
     local scan = pos and tail:sub(pos) or tail
     local ptok, ct
     for n in scan:gmatch('"prompt_tokens"%s*:%s*(%d+)') do ptok = tonumber(n) end
+    if not ptok then   -- Responses API names it input_tokens
+        for n in scan:gmatch('"input_tokens"%s*:%s*(%d+)') do ptok = tonumber(n) end
+    end
     for n in scan:gmatch('"cached_tokens"%s*:%s*(%d+)') do ct = tonumber(n) end
     return ptok, ct
 end

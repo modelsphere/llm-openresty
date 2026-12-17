@@ -22,7 +22,8 @@
 #   S7  gate counters: rej_conc/rej_ttft moved during the earlier sections
 #   S8  token path: a cached_tokens-emitting backend accrues exact ptok/ctok
 #       and the /_session_status hit rate equals ctok/ptok; without the field
-#       no_cached_field counts and ptok/ctok stay 0
+#       no_cached_field counts and ptok/ctok stay 0; S8e: a /v1/responses stream
+#       (usage outside the 2 KB tail) still counts ptok/ctok
 #   S9  TPS gate grading (adaptive_cc off): soft zone turn1 429 vs warm 200;
 #       hard trip probes only for turn>=2
 #   S10 runtime toggle off restores today's behaviour
@@ -169,7 +170,7 @@ EOF
 "$OPENRESTY" -p "$PREFIX" -c "$PREFIX/nginx.conf" -t 2>&1 | tail -1 | grep -q "successful" || { echo "nginx -t FAILED"; "$OPENRESTY" -p "$PREFIX" -c "$PREFIX/nginx.conf" -t; exit 1; }
 for p in 28941 28942 28943 28944; do
   extra=(); [ "$p" = "28943" ] && extra=(--cached-tokens 3)
-  setsid nohup "$PY" "$MOCK" --port $p --name m-$p --output-len 20 --chunk-delay-ms 1 --prefill-delay-ms 100 "${extra[@]}" >"$PREFIX/mock_$p.log" 2>&1 & disown
+  setsid nohup "$PY" "$MOCK" --port $p --name m-$p --output-len 20 --chunk-delay-ms 1 --prefill-delay-ms 100 ${extra[@]+"${extra[@]}"} >"$PREFIX/mock_$p.log" 2>&1 & disown
 done
 sleep 2
 "$OPENRESTY" -p "$PREFIX" -c "$PREFIX/nginx.conf"; sleep 2
@@ -180,7 +181,7 @@ H="Content-Type: application/json"; A="Authorization: Bearer $KEY"
 # The session id is built from turn+tag, so every section can start with
 # fresh sessions (critical: a sticky holder would re-feed an EWMA).
 fire(){ local hdr=(); if [ "${3:-}" != "-" ]; then hdr=(-H "x-phanrouter-session: {\"session_id\":\"s-${3}-${4:-d}\",\"turn\":$3}"); fi
-  curl -s -o /dev/null -w "%{http_code}" -N -H "$A" -H "$H" "${hdr[@]}" \
+  curl -s -o /dev/null -w "%{http_code}" -N -H "$A" -H "$H" ${hdr[@]+"${hdr[@]}"} \
        -d "{\"model\":\"x\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"prefill_delay_ms\":$2,\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
        "$1/v1/chat/completions"; }
 # firebad: structurally invalid phan header (empty session_id, turn 0)
@@ -387,6 +388,23 @@ pncf=$(sum $SP no_cached_field); ppt=$(sum $SP ptok); pct=$(sum $SP ctok)
 o_ncf=$(sum $OFFC no_cached_field); o_pt=$(sum $OFFC ptok); o_ad=$(sum $OFFC admit)
 { [ "$o_ncf" = "0" ] && [ "$o_pt" = "0" ] && [ "$o_ad" = "0" ]; } \
   && ok "S8d off-route + cached backend: zero counters everywhere" || no "S8d ncf=$o_ncf ptok=$o_pt admit=$o_ad"
+
+# S8e Responses API on the cached backend: usage (input_tokens +
+# input_tokens_details.cached_tokens) sits in response.completed BEFORE a ~4 KB
+# echoed output, outside the 2 KB tail. The captured usage object must still
+# count exactly one request: ptok > 0, ctok = 3. Before the capture: no ptok/ctok,
+# and no_cached_field instead.
+fireR(){ curl -s -o /dev/null -w "%{http_code}" -N -H "$A" -H "$H" \
+       -H "x-phanrouter-session: {\"session_id\":\"s-r-${3}\",\"turn\":$2}" \
+       -d "{\"model\":\"x\",\"stream\":true,\"prefill_delay_ms\":50,\"max_output_tokens\":20,\"token_bytes\":200,\"input\":\"hi\"}" \
+       "$1/v1/responses"; }
+pt_0=$(bs $SPC 1 ptok); ct_0=$(bs $SPC 1 ctok); nc_0=$(bs $SPC 1 no_cached_field)
+c8e=$(fireR $SPC 1 s8e); sleep 2
+pt_1=$(bs $SPC 1 ptok); ct_1=$(bs $SPC 1 ctok); nc_1=$(bs $SPC 1 no_cached_field)
+dpt=$(( ${pt_1%.*} - ${pt_0%.*} )); dct=$(( ${ct_1%.*} - ${ct_0%.*} )); dnc=$(( ${nc_1%.*} - ${nc_0%.*} ))
+{ [ "$c8e" = "200" ] && [ "$dpt" -gt 0 ] && [ "$dct" = "3" ] && [ "$dnc" = "0" ]; } \
+  && ok "S8e Responses stream: ptok +$dpt, ctok +$dct, no_cached_field +$dnc" \
+  || no "S8e code=$c8e dptok=$dpt dctok=$dct dno_cached_field=$dnc (want >0 / 3 / 0)"
 
 echo "########## S9 TPS gate grading (adaptive off, hard fuse) ##########"
 expire

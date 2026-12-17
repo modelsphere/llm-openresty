@@ -617,13 +617,11 @@ function _G.do_log_release(opts)
     --      **历史数据不可比,tps_limit_tps / tps_metrics 的阈值需按新口径重定**。
     local tpd = tps.tps_dict_if_on(opts)
     if tpd and ngx.status and ngx.status >= 200 and ngx.status < 300 then
-        local ctok
-        local tail = ngx.ctx.tps_tail
-        -- 取最后一个匹配:usage chunk 永远在流末尾,而响应正文里(如 tool-call 回显的 JSON)
-        -- 可能更早出现字面量 "completion_tokens",match 取最左会误命中,gmatch 迭代留最后一个才稳。
-        if tail then
-            for n in tail:gmatch('"completion_tokens"%s*:%s*(%d+)') do ctok = tonumber(n) end
-        end
+        -- Parse the captured usage object when there is one (tps.usage_feed), else
+        -- the raw tail. The last match wins: response text (tool-call JSON echo)
+        -- can carry the literal earlier. completion_tokens, or output_tokens on
+        -- the Responses API.
+        local ctok = tps.parse_output_tokens(tps.usage_text(ngx.ctx))
         if ctok and ctok >= opts.tps_min_tokens then
             ngx.update_time()
             -- 分母 = 请求总时长(含 prefill/TTFT),流式与非流式同一定义。
@@ -648,7 +646,7 @@ function _G.do_log_release(opts)
     -- is incremented, so the hit rate is not silently diluted toward zero.
     local spb = ngx.ctx.sp_bucket
     if spb and ngx.status and ngx.status >= 200 and ngx.status < 300 then
-        local ptok, ct = session_prio.parse_usage(ngx.ctx.tps_tail)
+        local ptok, ct = session_prio.parse_usage(tps.usage_text(ngx.ctx))
         if ptok and ct then
             session_prio.count(opts, spb, "ptok", ptok)
             session_prio.count(opts, spb, "ctok", ct)

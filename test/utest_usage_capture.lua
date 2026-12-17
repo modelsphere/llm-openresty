@@ -1,0 +1,100 @@
+-- resty unit tests: tps.usage_feed / parse_output_tokens / usage_text, plus
+-- session_prio.parse_usage on the captured object.
+-- Run: from the repo root, `resty -I lua test/utest_usage_capture.lua`
+-- Each body is fed in chunks of several sizes (1 byte up to the whole body),
+-- the same way bodylog_filter_chunk does, so anchors split across chunk
+-- boundaries are covered.
+local tps = assert(loadfile("lua/tps.lua"))()
+local sp  = assert(loadfile("lua/session_prio.lua"))()
+
+local pass, fail = 0, 0
+local function eq(name, got, exp)
+    if got == exp then pass = pass + 1
+    else fail = fail + 1; print("  ✗ " .. name .. "\n      got=" .. tostring(got) .. "\n      exp=" .. tostring(exp)) end
+end
+
+-- Mirror of the body_filter block in bodylog.lua.
+local function feed(body, size)
+    local ctx = {}
+    local i = 1
+    while i <= #body do
+        local c = body:sub(i, i + size - 1)
+        local prev = ctx.tps_tail or ""
+        local t = prev .. c
+        local st = ctx.tps_usage_st
+        if not st then st = {}; ctx.tps_usage_st = st end
+        tps.usage_feed(st, t, #prev)
+        ctx.tps_tail = #t > 2048 and t:sub(#t - 2048 + 1) or t
+        i = i + size
+    end
+    return ctx
+end
+local SIZES = { 1, 3, 7, 16, 17, 64, 1000, 4096, 1e9 }
+
+local function check(label, body, out, ptok, ctok)
+    for _, n in ipairs(SIZES) do
+        local ctx = feed(body, n)
+        local text = tps.usage_text(ctx)
+        local name = label .. " [chunk " .. (n == 1e9 and "whole" or n) .. "]"
+        eq(name .. " output", tps.parse_output_tokens(text), out)
+        local p, c = sp.parse_usage(text)
+        eq(name .. " prompt", p, ptok)
+        eq(name .. " cached", c, ctok)
+    end
+end
+
+-- A long echoed output, so usage ends up far more than 2 KB before the end.
+local echo_text = string.rep("lorem ipsum dolor sit amet ", 800)   -- ~21 KB
+local USAGE_R = '"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":1024},'
+             .. '"output_tokens":321,"output_tokens_details":{"reasoning_tokens":100},"total_tokens":1521}'
+local TOOLS = '"tools":[{"type":"function","name":"stats","parameters":{"type":"object",'
+           .. '"properties":{"usage":{"type":"string","description":"x"}}}}]'
+
+local function responses_stream(usage_and_tools)
+    return table.concat({
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","status":"in_progress","usage":null,"output":[]}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"say \\"usage\\":{\\"output_tokens\\":9}"}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed",',
+        usage_and_tools,
+        ',"output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"', echo_text, '"}]}]}}\n\n',
+    })
+end
+
+print("== Responses API ==")
+local b = responses_stream(USAGE_R)
+eq("fixture: usage is > 2 KB before the end", #b - b:find('"usage":{"input', 1, true) > 2048, true)
+check("responses", b, 321, 1200, 1024)
+check("responses, tools echoed after usage", responses_stream(USAGE_R .. "," .. TOOLS), 321, 1200, 1024)
+check("responses, tools echoed before usage", responses_stream(TOOLS .. "," .. USAGE_R), 321, 1200, 1024)
+-- Old behaviour for reference: the raw tail alone has no usage.
+eq("raw 2 KB tail has no output count", tps.parse_output_tokens(feed(b, 64).tps_tail), nil)
+
+print("== Chat Completions ==")
+local chat = table.concat({
+    'data: {"choices":[{"delta":{"content":"\\"completion_tokens\\": 7"}}],"usage":null}\n\n',
+    'data: {"choices":[{"delta":{"content":"', string.rep("a", 3000), '"}}],"usage":null}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":20,"total_tokens":70,',
+    '"prompt_tokens_details":{"cached_tokens":32}}}\n\n',
+    'data: [DONE]\n\n',
+})
+check("chat", chat, 20, 50, 32)
+-- sglang: usage in choices[0] and at the top level, same counts
+local sgl = 'data: {"choices":[{"delta":{},"usage":{"prompt_tokens":8,"completion_tokens":4}}],'
+         .. '"usage":{"prompt_tokens":8,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":0}}}\n\ndata: [DONE]\n\n'
+check("sglang two placements", sgl, 4, 8, 0)
+-- whitespace between the key and the object (non-compact JSON)
+check("whitespace json", '{"id":"x","usage" : { "prompt_tokens": 5, "completion_tokens": 6 }}', 6, 5, nil)
+-- non-stream Responses body
+check("non-stream responses", '{"id":"r","status":"completed",' .. USAGE_R .. ',"output":[{"text":"' .. echo_text .. '"}]}', 321, 1200, 1024)
+
+print("== no usage ==")
+check("no usage at all", 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n', nil, nil, nil)
+check("usage null only", '{"usage":null,"output":[]}', nil, nil, nil)
+-- an object under "usage" that never closes within the cap is dropped
+local st = {}
+local big = '"usage":{"x":"' .. string.rep("y", 2000) .. '"}'
+tps.usage_feed(st, big, 0)
+eq("unclosed-within-cap candidate dropped", st.usage == nil and st.pending == nil, true)
+
+print(string.format("\n%d passed, %d failed", pass, fail))
+os.exit(fail == 0 and 0 or 1)

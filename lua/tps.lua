@@ -190,4 +190,101 @@ function M.tps_allow_probe(opts)
     return n <= opts.tps_probe_per_window
 end
 
+-- ══════════════════════════════════════════════════════════════════════
+-- Usage capture (body_filter) + token parsing (log phase)
+-- ══════════════════════════════════════════════════════════════════════
+-- The rolling 2 KB tail is not enough to find usage on every API. Chat
+-- Completions puts usage in the last chunk, but the Responses API puts it
+-- inside the response.completed frame, and that frame then echoes the whole
+-- output after it: measured on 300 production /v1/responses streams, usage sat
+-- a median 15.4 KB before the end (max 83 KB), and only 2/300 were within 2 KB.
+-- So capture the usage object itself as it streams past.
+--
+-- usage_feed runs once per body chunk. Only the new bytes plus a short overlap are scanned
+-- (an anchor split across a chunk boundary is still found), so the cost stays
+-- proportional to the response, not to the number of chunks times 2 KB.
+-- Anchor: a raw `"usage"` key followed by `:{` (whitespace allowed). Inside a
+-- JSON string the quotes are escaped (\"usage\"), so text the model wrote can't
+-- match. A candidate is committed to st.usage only once its braces balance and
+-- it actually holds a *_tokens count: the Responses API also echoes the request
+-- tools, and a tool schema with a property named "usage" is a real JSON object
+-- that must not displace the real usage. The last committed object wins (sglang
+-- sends usage in choices[0] and at the top level; both carry the same counts).
+local USAGE_CAP     = 1024   -- a usage object is ~300 bytes; anything longer is not one
+local USAGE_OVERLAP = 16     -- > #'"usage" :' so a split anchor is re-scanned whole
+
+local function usage_balanced_end(s)
+    local depth = 0
+    local i = s:find("{", 1, true)
+    while i do
+        local ch = s:sub(i, i)
+        if ch == "{" then depth = depth + 1
+        else
+            depth = depth - 1
+            if depth == 0 then return i end
+        end
+        i = s:find("[{}]", i + 1)
+    end
+    return nil
+end
+
+local function usage_try_commit(st)
+    local p = st.pending
+    if not p then return end
+    local e = usage_balanced_end(p)
+    if e then
+        local obj = p:sub(1, e)
+        if obj:find('_tokens"%s*:%s*%d') then st.usage = obj end
+        st.pending = nil
+    elseif #p >= USAGE_CAP then
+        st.pending = nil   -- never closed within the cap: not a usage object
+    end
+end
+
+function M.usage_feed(st, t, nprev)
+    -- t = previous tail .. this chunk (the caller builds it for the tail anyway);
+    -- nprev = length of the previous tail, so t:sub(nprev + 1) is this chunk.
+    -- Finish an open candidate first, so a later anchor in the same chunk can't
+    -- replace a real usage object whose closing brace arrives in this chunk.
+    if st.pending then
+        st.pending = (st.pending .. t:sub(nprev + 1)):sub(1, USAGE_CAP)
+        usage_try_commit(st)
+    end
+    local i = nprev > USAGE_OVERLAP and (nprev - USAGE_OVERLAP + 1) or 1
+    while true do
+        local j = t:find('"usage"', i, true)
+        if not j then break end
+        if t:find('^%s*:%s*{', j + 7) then
+            -- An anchor in the overlap was seen last chunk; starting from it
+            -- again rebuilds the same bytes, so a repeat is harmless.
+            st.pending = t:sub(j, j + USAGE_CAP - 1)
+            usage_try_commit(st)
+        end
+        i = j + 7
+    end
+end
+
+-- Last value of "<name>":<int> in s, or nil. The closing quote is part of the
+-- key, so "output_tokens" does not match "output_tokens_details".
+local function last_int(s, name)
+    local v
+    for n in s:gmatch('"' .. name .. '"%s*:%s*(%d+)') do v = tonumber(n) end
+    return v
+end
+M.last_int = last_int
+
+-- Output token count: completion_tokens (Chat Completions / Completions) or
+-- output_tokens (Responses API). text is the captured usage object when there
+-- is one, else the raw tail.
+function M.parse_output_tokens(text)
+    if type(text) ~= "string" then return nil end
+    return last_int(text, "completion_tokens") or last_int(text, "output_tokens")
+end
+
+-- What the log phase should parse: the captured usage object, else the tail.
+function M.usage_text(ctx)
+    local st = ctx.tps_usage_st
+    return (st and st.usage) or ctx.tps_tail
+end
+
 return M
