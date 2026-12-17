@@ -620,8 +620,29 @@ func extractFromObjDepth(obj map[string]any, rf *respFields, depth int) {
 			rf.reasoning = think
 		}
 	}
+	// Anthropic Messages (/v1/messages) splits usage across two frames: message_start
+	// carries input_tokens and cache_read_input_tokens under message.usage, and
+	// message_delta at the end carries a top-level usage that (vLLM, current sglang)
+	// holds only output_tokens. Replacing on every frame kept just the last one and
+	// recorded the prompt as 0. Seed from message_start, then let message_delta
+	// overwrite only the keys it actually sends.
+	if t, _ := obj["type"].(string); t == "message_start" {
+		if msg, ok := obj["message"].(map[string]any); ok && msg != nil {
+			if u, ok := msg["usage"].(map[string]any); ok && u != nil {
+				rf.usage = copyMap(u)
+			}
+		}
+	}
 	if u, ok := obj["usage"].(map[string]any); ok && u != nil {
-		rf.usage = u
+		if prev, _ := rf.usage.(map[string]any); prev != nil && obj["type"] == "message_delta" {
+			merged := copyMap(prev)
+			for k, v := range u {
+				merged[k] = v
+			}
+			rf.usage = merged
+		} else {
+			rf.usage = u
+		}
 	}
 	if u, ok := obj["actual_usage"].(map[string]any); ok && u != nil {
 		rf.actualUsage = u
@@ -1533,6 +1554,21 @@ func extractUsage(m map[string]any) usageTokens {
 	if u.compl == 0 {
 		u.compl = getInt64(us["output_tokens"])
 	}
+	// Anthropic Messages counts input differently: input_tokens is only the UNCACHED part,
+	// with cache_read_input_tokens and cache_creation_input_tokens reported beside it
+	// (vLLM and current sglang both emit it this way). The prompt is the sum of the three
+	// and the cache hit is cache_read_input_tokens. Without a cache field present,
+	// input_tokens already is the whole prompt (older sglang, or prompt details off).
+	if _, isChat := us["prompt_tokens"]; !isChat {
+		cr, hasCR := us["cache_read_input_tokens"].(float64)
+		cc, hasCC := us["cache_creation_input_tokens"].(float64)
+		if hasCR || hasCC {
+			u.prompt = getInt64(us["input_tokens"]) + int64(cr) + int64(cc)
+			if hasCR {
+				u.cached = int64(cr)
+			}
+		}
+	}
 	if u.total == 0 {
 		u.total = u.prompt + u.compl
 	}
@@ -1563,6 +1599,16 @@ func extractUsage(m map[string]any) usageTokens {
 		u.reasoning = getInt64(us["reasoning_tokens"])
 	}
 	return u
+}
+
+// copyMap returns a shallow copy, so merging one frame's usage into another's never
+// writes into a map that the decoded frame still owns.
+func copyMap(m map[string]any) map[string]any {
+	c := make(map[string]any, len(m))
+	for k, v := range m {
+		c[k] = v
+	}
+	return c
 }
 
 // cachedUsage / cachedPeer 复用 handleConn 预算并缓存到 m 的结果（__usage / __peer），
