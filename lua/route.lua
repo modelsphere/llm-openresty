@@ -801,12 +801,12 @@ function M.reject_all_state(opts)
     return opts.reject_all == true, opts._reject_all_from_route and "route" or "default"
 end
 
--- Finish the request with the route's reject_all status. Counted in reject_stat as
--- "<route>:reject_all", so /_429_status and the exporter's rejected totals see it.
+-- Finish the request with the route's reject_all status. Counted only in the route's own ctl dict
+-- (/_reject_all_status), NOT in reject_stat: everything there is read as load shedding
+-- (/_429_status totals, openresty_rejected_total), and a planned closure is not overload -- the same
+-- reason the rate-limit switch keeps its would-reject counts out of it.
 function M.reject_all_exit(opts)
     local status = opts.reject_all_status or 429
-    local rj = ngx.shared.reject_stat
-    if rj then rj:incr((opts.route_name or "-") .. ":reject_all", 1, 0) end
     local ctl = ngx.shared[opts.cch_ctl_dict]
     if ctl then ctl:incr("reject_all_hits", 1, 0) end
     ngx.status = status

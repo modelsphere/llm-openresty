@@ -9,7 +9,8 @@
 #   R8     a closed route never contacts a backend: all peers dead -> still 429, not 502/503
 #   R9     unparsable values: reject_all stays off, status falls back to 429, no Retry-After
 #   R10    a bad API key is still 401 on a closed route; a good one gets the 429
-#   R11    counted in /_429_status (reason reject_all) and /_reject_all_status; ?reset_counts=1 zeroes it
+#   R11    counted in /_reject_all_status and NOT in /_429_status (a planned closure is not load
+#          shedding); ?reset_counts=1 zeroes it
 #   R12    toggle input: GET -> 405; ?on=1&reset=1 -> 400; ?on=maybe -> 400
 #   R13    the runtime override survives `openresty -s reload`
 #   R14    /_route_opts lists reject_all with the route's value
@@ -118,8 +119,8 @@ grep -q "reject_all_status=abc is not an HTTP status" "$PREFIX/logs/error.log" &
 c=$(chat ak 0 sk-bad); [ "$c" = 401 ] && ok "R10 ak: bad key -> 401 even though the route is closed" || no "R10 ak bad key: $c"
 c=$(chat ak 0 sk-good); [ "$c" = 429 ] && ok "R10 ak: good key -> 429" || no "R10 ak good key: $c"
 
-n=$(st on "d['rejected']"); r=$(curl -s "$(U on)/_429_status" | js "d['by_reason'].get('reject_all', 0)")
-[ "$n" -ge 3 ] 2>/dev/null && [ "$r" -ge 3 ] 2>/dev/null && ok "R11 on: counted (status rejected=$n, /_429_status reject_all=$r)" || no "R11 counts: rejected=$n 429_status=$r"
+n=$(st on "d['rejected']"); r=$(curl -s "$(U on)/_429_status" | js "d['total'], d['by_reason'].get('reject_all', 0)")
+[ "$n" -ge 3 ] 2>/dev/null && [ "$r" = "(0, 0)" ] && ok "R11 on: counted in /_reject_all_status ($n), not in /_429_status $r" || no "R11 counts: rejected=$n 429_status(total, reject_all)=$r"
 tog on reset_counts=1 >/dev/null; [ "$(st on "d['rejected']")" = 0 ] && ok "R11 ?reset_counts=1 zeroes the count" || no "R11 reset_counts: $(st on "d['rejected']")"
 
 c=$(curl -s -o /dev/null -w "%{http_code}" "$(U of)/_reject_all_toggle?on=1"); [ "$c" = 405 ] && ok "R12 GET toggle -> 405" || no "R12 GET toggle -> $c"

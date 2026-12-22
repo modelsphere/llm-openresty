@@ -393,9 +393,9 @@ with `reject_all_status` (429 by default) and a JSON body
   count), then the route option. As with the rate-limit override, it lives in one instance's
   shared memory: send it to every openresty replica, and use the route option for anything longer
   than an incident.
-- Counted as reason `reject_all` in `/_429_status` (so the exporter's rejected totals include it)
-  and in `/_reject_all_status`, which also shows the state and where it comes from
-  (`runtime`, `route` or `default`).
+- Counted in `/_reject_all_status`, which also shows the state and where it comes from
+  (`runtime`, `route` or `default`). Not counted in `/_429_status` or the exporter's
+  `openresty_rejected_total`: those mean load shedding, and a planned closure is not overload.
 
 **Body logging** captures full request and response bodies asynchronously over a
 cosocket (a length-prefixed binary frame; the request path never blocks on it) and
