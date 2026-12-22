@@ -119,4 +119,52 @@ assert(not out9:find("actual_usage", 1, true) and out9:find('"input_tokens":3', 
 assert(run({ postprocess = "off" }, "text/event-stream", { ev }) == ev)
 _G.POSTPROCESS_DEFAULT = nil
 
+-- 10. false is off (a ModelRoute "false" arrives as the Lua boolean), also with a default set.
+_G.POSTPROCESS_DEFAULT = "t_a"
+assert(pp.parse_spec(false) and #pp.parse_spec(false) == 0)
+assert(run({ postprocess = false }, "text/plain", { "x" }) == "x", "postprocess=false must be off")
+
+-- 11. A route list naming no known handler falls back to the default instead of switching it off;
+--     a list with at least one known handler is used as written.
+logged = {}
+assert(run({ postprocess = "t_typo" }, "text/plain", { "x" }) == "a(x)", "all-unknown list must fall back to the default")
+assert(run({ postprocess = "t_typo,t_b" }, "text/plain", { "x" }) == "b(x)")
+_G.POSTPROCESS_DEFAULT = nil
+assert(run({ postprocess = "t_typo" }, "text/plain", { "x" }) == "x")
+
+-- 12. SSE: a line with no newline is held only up to SSE_HOLD_MAX; past that it goes out as received
+--     and the rest of the line passes through, and the next line is scanned again.
+local saved_max = pp.SSE_HOLD_MAX
+pp.SSE_HOLD_MAX = 64
+local long = "data: " .. string.rep("z", 200)
+local ev = 'data: {"usage":{"p":1},"actual_usage":{"p":1}}\n\n'
+local pieces, emitted_before_newline = {}, 0
+local ctx12 = {}
+do
+    local previous_ngx = _G.ngx
+    _G.ngx = { ctx = ctx12, status = 200, header = { content_type = "text/event-stream", content_length = 1 },
+               arg = {}, ERR = "error", WARN = "warn", log = function() end }
+    local opts = { postprocess = "strip_actual_usage" }
+    _G.do_postprocess_header(opts)
+    local out = {}
+    local stream = { long:sub(1, 100), long:sub(101), "tail-of-line\n", ev }
+    for i, p in ipairs(stream) do
+        ngx.arg[1], ngx.arg[2] = p, i == #stream
+        _G.do_postprocess_body(opts)
+        out[#out + 1] = ngx.arg[1]
+        if i == 2 then emitted_before_newline = #table.concat(out) end
+    end
+    _G.ngx = previous_ngx
+    local all = table.concat(out)
+    assert(emitted_before_newline >= #long, "over-long line was held: " .. emitted_before_newline)
+    assert(all == long .. "tail-of-line\n" .. 'data: {"usage":{"p":1}}\n\n', all)
+end
+
+-- 13. SSE: if the scan throws, the held partial line and the chunk go out as received, then pass-through.
+pp.SSE_HOLD_MAX = "not a number"          -- makes the size check throw inside the protected scan
+local half1, half2 = 'data: {"actual_usage":', '{"p":1}}\n\n'
+local o13 = run({ postprocess = "strip_actual_usage" }, "text/event-stream", { half1, half2, "data: x\n\n" })
+assert(o13 == half1 .. half2 .. "data: x\n\n", "held bytes lost on a scan error: " .. o13)
+pp.SSE_HOLD_MAX = saved_max
+
 print("utest_postprocess_chain: all passed")

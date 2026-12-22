@@ -97,6 +97,9 @@ local OFF = { off = true, none = true }
 local parsed_cache = {}
 local function parse_spec(spec)
     if spec == nil then return nil end
+    -- false is off: a ModelRoute value "false" reaches the route conf as the Lua boolean false
+    -- (autoconfig renders true/false/numbers bare), and so does an unquoted YAML off/no.
+    if spec == false then return {} end
     if type(spec) == "table" then
         local names, seen = {}, {}
         for _, n in ipairs(spec) do
@@ -123,10 +126,7 @@ M.parse_spec = parse_spec   -- exposed for unit tests
 -- Resolve which handlers apply to this request: the route opt wins, then the global
 -- default. Returns an ordered list of handler tables, or nil when post-processing is off.
 local warned = {}
-local function resolve(opts)
-    local names = parse_spec(opts and opts.postprocess)
-    if names == nil then names = parse_spec(_G.POSTPROCESS_DEFAULT) end
-    if not names or #names == 0 then return nil end
+local function handlers_of(names)
     local list = {}
     for _, n in ipairs(names) do
         local h = M.handlers[n]
@@ -136,6 +136,24 @@ local function resolve(opts)
             warned[n] = true
             ngx.log(ngx.ERR, "postprocess: unknown handler '", n, "', skipped")
         end
+    end
+    return list
+end
+
+local function resolve(opts)
+    local names = parse_spec(opts and opts.postprocess)
+    local list
+    if names ~= nil then
+        if #names == 0 then return nil end           -- explicitly off
+        list = handlers_of(names)
+        -- A route list naming no known handler (a typo, or a handler only a newer image has) must not
+        -- quietly switch off the default as well: fall back to it, as if the route had set nothing.
+        if #list == 0 then names = nil end
+    end
+    if names == nil then
+        local d = parse_spec(_G.POSTPROCESS_DEFAULT)
+        if not d or #d == 0 then return nil end
+        list = handlers_of(d)
     end
     if #list == 0 then return nil end
     return list
@@ -616,6 +634,67 @@ local function strip_actual_usage_text(text, sse)
 end
 M.strip_actual_usage_text = strip_actual_usage_text  -- exposed for unit tests
 
+-- SSE: whole lines only (a partial last line waits for the next chunk). A line without the key is
+-- passed on as is; a chunk without it is not even split into lines.
+-- The partial line held back is capped: a line longer than SSE_HOLD_MAX (a stream with no "\n" line
+-- ends, or a runaway frame) is emitted as received and the rest of that line passes through
+-- unscanned, so streaming never stalls and memory stays bounded. 1 MiB is far above a real frame,
+-- including a Responses terminal event that carries the whole response.
+M.SSE_HOLD_MAX = 1024 * 1024   -- read at run time, so tests can lower it
+
+local function sse_lines(ctx, pending, eof)
+    local out = {}
+    if ctx.skip then                                    -- inside an over-long line: up to its newline
+        local nl = find(pending, "\n", 1, true)
+        if not nl then return pending end
+        ctx.skip = nil
+        out[1] = sub(pending, 1, nl)
+        pending = sub(pending, nl + 1)
+    end
+    if not find(pending, AU_KEY, 1, true) then
+        if eof or pending == "" or byte(pending, -1) == 10 then out[#out + 1] = pending
+        else
+            local last, p = 0, find(pending, "\n", 1, true)
+            while p do last = p; p = find(pending, "\n", p + 1, true) end
+            ctx.left = sub(pending, last + 1)
+            out[#out + 1] = sub(pending, 1, last)
+        end
+    else
+        local pos = 1
+        while true do
+            local nl = find(pending, "\n", pos, true)
+            if not nl then
+                local rest = sub(pending, pos)
+                if eof then out[#out + 1] = strip_actual_usage_text(rest, true)
+                else ctx.left = rest end
+                break
+            end
+            out[#out + 1] = strip_actual_usage_text(sub(pending, pos, nl), true)
+            pos = nl + 1
+        end
+    end
+    if ctx.left and #ctx.left > M.SSE_HOLD_MAX then
+        ngx.log(ngx.WARN, "postprocess strip_actual_usage: SSE line over ", M.SSE_HOLD_MAX,
+                " bytes without a newline; passing it through unscanned")
+        out[#out + 1] = ctx.left
+        ctx.left, ctx.skip = nil, true
+    end
+    return concat(out)
+end
+
+local function sse_body(ctx, chunk, eof)
+    if ctx.failed then return nil end
+    local pending = (ctx.left or "") .. (chunk or "")
+    ctx.left = nil
+    local ok, out = pcall(sse_lines, ctx, pending, eof)
+    if ok then return out end
+    -- If the scan ever throws, the held line and this chunk go out as received and the rest of the
+    -- stream passes through untouched (run_stage alone would drop the held bytes).
+    ngx.log(ngx.ERR, "postprocess strip_actual_usage: SSE scan error, passing through: ", out)
+    ctx.left, ctx.skip, ctx.failed = nil, nil, true
+    return pending
+end
+
 M.register("strip_actual_usage", {
     buffered = false,
     rewrites_length = true,
@@ -658,30 +737,7 @@ M.register("strip_actual_usage", {
             if eof or st.done then au_flush_held(st, out) end
             return concat(out)
         end
-        -- SSE: whole lines only (a partial last line waits for the next chunk). A line without the
-        -- key is passed on as is; a chunk without it is not even split into lines.
-        local pending = (ctx.left or "") .. (chunk or "")
-        ctx.left = nil
-        if not find(pending, AU_KEY, 1, true) then
-            if eof or byte(pending, -1) == 10 then return pending end
-            local last, p = 0, find(pending, "\n", 1, true)
-            while p do last = p; p = find(pending, "\n", p + 1, true) end
-            ctx.left = sub(pending, last + 1)
-            return sub(pending, 1, last)
-        end
-        local out, pos = {}, 1
-        while true do
-            local nl = find(pending, "\n", pos, true)
-            if not nl then
-                local rest = sub(pending, pos)
-                if eof then out[#out + 1] = strip_actual_usage_text(rest, true)
-                else ctx.left = rest end
-                break
-            end
-            out[#out + 1] = strip_actual_usage_text(sub(pending, pos, nl), true)
-            pos = nl + 1
-        end
-        return concat(out)
+        return sse_body(ctx, chunk, eof)
     end,
 })
 
