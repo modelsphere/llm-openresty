@@ -630,12 +630,32 @@ M.register("strip_actual_usage", {
         if ctx.json then
             local st = ctx.au
             if not st then st = au_new(); ctx.au = st end
-            local out = {}
-            if chunk and chunk ~= "" then
-                if st.done then return nil end
-                au_feed(st, chunk, out, false)
+            if st.done and not st.failed then
+                -- the document is closed or was never an object: pass through, but still hand
+                -- back anything an earlier chunk left held
+                if not (st.pc or st.key or st.drop) then return nil end
             end
-            if eof then au_flush_held(st, out) end
+            local out = {}
+            if st.failed then return nil end
+            if chunk and chunk ~= "" and not st.done then
+                -- what earlier chunks left held, in emission order -- needed only if the scan below throws
+                local before = {}
+                au_flush_held({ pc = st.pc, key = st.key, drop = st.drop }, before)
+                local ok, err = pcall(au_feed, st, chunk, out, false)
+                if not ok then
+                    -- Unreachable as far as anyone can tell, but if the scanner ever throws mid-body its
+                    -- state is no longer trustworthy: drop whatever this chunk produced, emit what earlier
+                    -- chunks held plus this chunk as received, and pass the rest of the body through.
+                    ngx.log(ngx.ERR, "postprocess strip_actual_usage: scanner error, passing through: ", err)
+                    before[#before + 1] = chunk
+                    st.pc, st.key, st.drop = nil, nil, nil
+                    st.failed, st.done = true, true
+                    return concat(before)
+                end
+            elseif chunk and chunk ~= "" then
+                out[#out + 1] = chunk
+            end
+            if eof or st.done then au_flush_held(st, out) end
             return concat(out)
         end
         -- SSE: whole lines only (a partial last line waits for the next chunk). A line without the
