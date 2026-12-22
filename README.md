@@ -384,7 +384,7 @@ with `reject_all_status` (429 by default) and a JSON body
   and any gateway in front keep seeing the route as up. A missing or bad API key is still a 401.
 - Options, all in the route conf or the ModelRoute's `nginx.values`:
   - `reject_all` (default off);
-  - `reject_all_status` (400-599; anything else is logged and 429 is used);
+  - `reject_all_status` (400-599 except nginx's 444/499; anything else is logged and 429 is used);
   - `reject_all_message` (the `error.message`);
   - `reject_all_retry_after` (seconds for a `Retry-After` header; unset sends none).
 - Independent of the rate-limit master switch: `load_rate_limit: false` does not open a closed route.

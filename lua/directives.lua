@@ -67,7 +67,7 @@ M.DIRECTIVES = {
   { key = "reject_all", label = "Refuse all requests", group = "Capacity & failover", kind = "boolean",
     detail = "On, every inference request on the route is answered with reject_all_status (429 by default) without reaching a backend -- for taking a model out of service while keeping the route registered. Probes (/v1/models, /health) still pass, and a bad API key is still a 401. Independent of load-based rate limiting. A runtime override from /_reject_all_toggle wins over this value; /_reject_all_status shows the state and the refused count. Accepts true/false (also yes/no, on/off, 1/0); anything else is logged and it stays off." },
   { hidden = true, key = "reject_all_status", label = "Refuse-all status", group = "Capacity & failover", kind = "number",
-    detail = "HTTP status returned while reject_all is on. 400-599; anything else is logged and 429 is used." },
+    detail = "HTTP status returned while reject_all is on. 400-599 except 444 and 499 (nginx closes the connection on those, so no body would be sent); anything else is logged and 429 is used." },
   { key = "reject_all_message", label = "Refuse-all message", group = "Capacity & failover", kind = "text",
     fallback = "this model is temporarily not accepting requests",
     detail = "error.message in the reply while reject_all is on. Default: \"this model is temporarily not accepting requests\"." },

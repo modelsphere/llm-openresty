@@ -243,9 +243,12 @@ function _G.register_route(name, opts_factory)
     do
         local raw = opts.reject_all_status
         local st = tonumber(raw)
-        if raw ~= nil and not (st and st >= 400 and st <= 599 and st == math.floor(st)) then
+        -- 444 and 499 are nginx-internal: ngx.exit(444) closes the connection without a response,
+        -- so the client would get neither the JSON body nor Retry-After
+        if raw ~= nil and not (st and st >= 400 and st <= 599 and st == math.floor(st)
+                               and st ~= 444 and st ~= 499) then
             ngx.log(ngx.ERR, "[", name, "] reject_all_status=", tostring(raw),
-                    " is not an HTTP status 400-599 - using 429")
+                    " is not an HTTP status 400-599 (444 and 499 excluded) - using 429")
             st = nil
         end
         opts.reject_all_status = st or 429
