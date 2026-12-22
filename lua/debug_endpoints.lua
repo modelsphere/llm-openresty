@@ -586,6 +586,89 @@ function _G.dbg_rate_limit_toggle(opts)
     ngx.say(cjson_dbg.encode(view))
 end
 
+-- ── reject_all (see route.reject_all_state) ──
+local function reject_all_view(opts)
+    local on, source = route.reject_all_state(opts)
+    local ctl = ngx.shared[opts.cch_ctl_dict]
+    local ovr = ctl and ctl:get(route.REJECT_ALL_KEY)
+    local override = nil                                 -- absent = no override
+    if ovr ~= nil then override = (ovr == 1) end         -- not `a and b or nil`: that turns false into nil
+    return {
+        route            = opts.route_name,
+        on               = on,
+        source           = source,                       -- runtime | route | default
+        runtime_override = override,
+        route_value      = opts.reject_all,
+        status           = opts.reject_all_status,
+        retry_after      = opts.reject_all_retry_after,
+        message          = opts.reject_all_message,
+        rejected         = ctl and (ctl:get("reject_all_hits") or 0) or 0,   -- since worker start; survives reload
+        ctl_dict_declared = ctl and true or false,
+    }
+end
+
+-- GET /_reject_all_status -> whether the route is refusing everything, why, and how many it refused.
+function _G.dbg_reject_all_status(opts)
+    if util.opts_missing(opts) then return end
+    ngx.header["Content-Type"] = "application/json"
+    ngx.say(cjson_dbg.encode(reject_all_view(opts)))
+end
+
+-- POST /_reject_all_toggle?on=1|0 -> runtime override (no reload; survives reload). POST only, and the
+--                                    location is bound to 127.0.0.1.
+--      /_reject_all_toggle?reset=1 -> drop the override, back to the route value
+--      /_reject_all_toggle?reset_counts=1 -> zero the refused counter
+function _G.dbg_reject_all_toggle(opts)
+    if util.opts_missing(opts) then return end
+    ngx.header["Content-Type"] = "application/json"
+    if ngx.req.get_method() ~= "POST" then
+        ngx.status = 405
+        ngx.header["Allow"] = "POST"
+        ngx.say(cjson_dbg.encode({ route = opts.route_name, ok = false,
+            error = "POST only; read the state with GET /_reject_all_status" }))
+        return
+    end
+    local ctl = ngx.shared[opts.cch_ctl_dict]
+    local args = ngx.req.get_uri_args()
+    local function bad(msg)
+        ngx.status = 400
+        ngx.say(cjson_dbg.encode({ route = opts.route_name, ok = false, error = msg }))
+    end
+    if not ctl and (args.on ~= nil or args.reset ~= nil or args.reset_counts ~= nil) then
+        return bad("lua_shared_dict " .. tostring(opts.cch_ctl_dict) .. " not declared; nothing can be overridden")
+    end
+    local function flag(name)
+        local v = args[name]
+        if v == nil then return false end
+        return util.parse_bool(v)                        -- nil = unparsable
+    end
+    local reset, reset_counts = flag("reset"), flag("reset_counts")
+    local on = nil
+    if args.on ~= nil then on = util.parse_bool(args.on) end
+    if (args.on ~= nil and on == nil) or reset == nil or reset_counts == nil then
+        return bad("use ?on=1 (refuse every request) | ?on=0 (serve) | ?reset=1 | ?reset_counts=1")
+    end
+    if args.on ~= nil and reset then
+        return bad("?on and ?reset=1 contradict each other; send one of them")
+    end
+    local changes = {}
+    if args.on ~= nil then
+        ctl:set(route.REJECT_ALL_KEY, on and 1 or 0)
+        changes.override = on
+    end
+    if reset then
+        ctl:delete(route.REJECT_ALL_KEY)
+        changes.override = "removed"
+    end
+    if reset_counts then
+        ctl:delete("reject_all_hits")
+        changes.counts_reset = true
+    end
+    local view = reject_all_view(opts)
+    view.ok, view.changes = true, changes
+    ngx.say(cjson_dbg.encode(view))
+end
+
 -- GET /_429_status → 全路由 429 限流累计计数(按 route × reason 聚合)。
 -- 计数在 do_route 三个硬 429 出口 incr("<route>:<reason>")；reason=concurrency/ttft/tps。
 -- 计数存 reject_stat(全局共享 dict)：跨 reload 存活、进程重启清零。GET ?reset=1 手动清零(仅 127.0.0.1)。

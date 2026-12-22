@@ -69,6 +69,8 @@ M.DEFAULTS = {
     rt_limit_factor            = global("RT_LIMIT_FACTOR"),
     -- `~= false`: a session_base.conf older than this switch has no such global, and limiting must stay on
     load_rate_limit            = function() return _G.LOAD_RATE_LIMIT_ENABLED ~= false end,
+    reject_all                 = false,
+    reject_all_status          = 429,
     max_more_tries             = 2,
     cross_tier_fallback        = true,
     -- health checks / routing
@@ -232,6 +234,33 @@ function _G.register_route(name, opts_factory)
     -- An unparsable value falls back to the global default, so it must not be reported as source=route.
     opts._load_rate_limit_from_route = opts.load_rate_limit ~= nil and util.parse_bool(opts.load_rate_limit) ~= nil
     util.bool_opt(opts, "load_rate_limit", D("load_rate_limit"), name)
+    -- reject_all: answer every inference request on the route with reject_all_status (429 by default),
+    -- without touching a backend. For taking a route out of service while keeping it registered: the
+    -- route keeps its peers, health checks and probes (/v1/models, /health still pass). Independent of
+    -- load_rate_limit. A runtime override (/_reject_all_toggle) wins over this; see M.reject_all_state.
+    opts._reject_all_from_route = opts.reject_all ~= nil and util.parse_bool(opts.reject_all) ~= nil
+    util.bool_opt(opts, "reject_all", false, name)
+    do
+        local raw = opts.reject_all_status
+        local st = tonumber(raw)
+        if raw ~= nil and not (st and st >= 400 and st <= 599 and st == math.floor(st)) then
+            ngx.log(ngx.ERR, "[", name, "] reject_all_status=", tostring(raw),
+                    " is not an HTTP status 400-599 - using 429")
+            st = nil
+        end
+        opts.reject_all_status = st or 429
+        raw = opts.reject_all_retry_after
+        local ra = tonumber(raw)
+        if raw ~= nil and not (ra and ra >= 0) then
+            ngx.log(ngx.ERR, "[", name, "] reject_all_retry_after=", tostring(raw),
+                    " is not a number of seconds - no Retry-After header")
+            ra = nil
+        end
+        opts.reject_all_retry_after = ra and math.floor(ra) or nil
+        if opts.reject_all_message ~= nil and type(opts.reject_all_message) ~= "string" then
+            opts.reject_all_message = tostring(opts.reject_all_message)
+        end
+    end
     util.bool_opt(opts, "cch_default_enabled", _G.CCH_STRIP_DEFAULT_ENABLED == true, name)
     -- Kimi tool_call_id normalize 每路由默认（factory 显式设 false 即永久关，重启也不恢复；缺省回落全局 _G.KIMI_NORMALIZE_DEFAULT_ENABLED）
     util.bool_opt(opts, "kimi_normalize_default_enabled", _G.KIMI_NORMALIZE_DEFAULT_ENABLED == true, name)
@@ -753,6 +782,45 @@ function M.would_reject_counts(opts)
         out[r] = ctl and (ctl:get("rl_would:" .. r) or 0) or 0
     end
     return out
+end
+
+-- ══════════════════════════════════════════════════════════════════════
+-- ── reject_all: refuse every inference request on the route ──
+-- Two layers, highest first:
+--   runtime  ngx.shared[opts.cch_ctl_dict] "reject_all" = 1/0, set by /_reject_all_toggle;
+--            no reload, survives one; ?reset=1 removes it
+--   route    opts.reject_all (route conf / ModelRoute nginx.values), default false
+-- Returns on, source ("runtime" | "route" | "default").
+local RA_KEY = "reject_all"
+M.REJECT_ALL_KEY = RA_KEY
+
+function M.reject_all_state(opts)
+    local ctl = ngx.shared[opts.cch_ctl_dict]
+    local ovr = ctl and ctl:get(RA_KEY)
+    if ovr ~= nil then return ovr == 1, "runtime" end
+    return opts.reject_all == true, opts._reject_all_from_route and "route" or "default"
+end
+
+-- Finish the request with the route's reject_all status. Counted in reject_stat as
+-- "<route>:reject_all", so /_429_status and the exporter's rejected totals see it.
+function M.reject_all_exit(opts)
+    local status = opts.reject_all_status or 429
+    local rj = ngx.shared.reject_stat
+    if rj then rj:incr((opts.route_name or "-") .. ":reject_all", 1, 0) end
+    local ctl = ngx.shared[opts.cch_ctl_dict]
+    if ctl then ctl:incr("reject_all_hits", 1, 0) end
+    ngx.status = status
+    ngx.header["Content-Type"] = "application/json"
+    if opts.reject_all_retry_after then ngx.header["Retry-After"] = tostring(opts.reject_all_retry_after) end
+    ngx.say(cjson.encode({
+        error = {
+            type    = "route_unavailable",
+            code    = "reject_all",
+            message = opts.reject_all_message or "this model is temporarily not accepting requests",
+            route   = opts.route_name,
+        }
+    }))
+    return ngx.exit(status)
 end
 
 -- M.derive_mincc(opts, maxcc) — AIMD 下限(慢启动 floor + clamp band 下界)。

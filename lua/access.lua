@@ -90,6 +90,10 @@ function _G.do_route(opts)
     -- 限流 429。尤其两级 nginx 串联时,内层一忙就把探测 429 掉 → 外层健康检查误判后端不可用。
     -- 仅放行三个限流出口,仍走正常 pick + proxy(拿后端真实响应);503(全 banned)不放行。
     local is_probe = (ngx.var.uri == "/v1/models" or ngx.var.uri == "/health")
+    -- reject_all (route.reject_all_state): the route is closed. Checked after auth (a bad key is still
+    -- a 401) and before anything reads the body or touches a peer, so a closed route costs nothing.
+    -- Probes pass, so health checks and a gateway in front keep seeing the route as up.
+    if not is_probe and route.reject_all_state(opts) then return route.reject_all_exit(opts) end
     -- Rate-limit master switch (route.rate_limit_state). Off: the concurrency / TTFT / TPS checks below
     -- still run and count what they would have refused, but let the request through. Everything that
     -- feeds them -- EWMAs, the AIMD loop, health bans and the all-banned 503 -- is unaffected.
