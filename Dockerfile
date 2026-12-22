@@ -1,14 +1,26 @@
 # OpenResty session router image.
 #
-# BASE defaults to a public image so a plain checkout builds anywhere:
+# BASE defaults to the upstream OpenResty image (docker-openresty, Ubuntu jammy,
+# amd64 + arm64), pinned by digest, so a plain checkout builds anywhere:
 #
 #   docker build -t llm-openresty:dev .
 #
-# Where the build host cannot reach openresty.org, pass a base that already carries
-# OpenResty and turn the install off:
+# Why not install the package from openresty.org on top of ubuntu:22.04 (the old
+# default): openresty.org keeps only a few versions per architecture and drops older
+# ones. 1.29.2.3-1~jammy1 disappeared from both repositories, and the arm64 one now
+# carries 1.31.x only, so a pinned install stops building without any change here.
+# A digest-pinned image does not move. That path is still available for hosts that
+# want it -- pick a version the repository currently has:
+#
+#   docker build --build-arg BASE=ubuntu:22.04 --build-arg INSTALL_OPENRESTY=1 \
+#                --build-arg OPENRESTY_VER=<version>-1~jammy1 -t llm-openresty:x .
+#
+# Where the build host cannot reach Docker Hub or the Ubuntu archive, pass a base that
+# already carries OpenResty and the tools listed in EXTRA_PACKAGES, and skip the
+# package step:
 #
 #   docker build --build-arg BASE=<registry>/openresty-base:1.29.2.3 \
-#                --build-arg INSTALL_OPENRESTY=0 -t llm-openresty:x .
+#                --build-arg EXTRA_PACKAGES= -t llm-openresty:x .
 #
 # INSTALL_OPENRESTY is an explicit switch rather than a test for an existing
 # installation, deliberately. Detecting it with `[ -x /usr/local/openresty/bin/
@@ -22,21 +34,30 @@
 # (session_route_<route>.conf) are NOT baked in -- they are mounted into
 # conf.d/routes/ at runtime, so adding a model never requires rebuilding.
 
-ARG BASE=ubuntu:22.04
+ARG BASE=openresty/openresty:1.29.2.3-jammy@sha256:024dbda91f007d7b1c55e9cf4def85bf4f782356dd58961fc3572984d26b81ab
 FROM ${BASE}
 
 # ARGs are scoped to the build stage: these must be re-declared after FROM to be
 # visible in the instructions below.
 ARG OPENRESTY_VER=1.29.2.3-1~jammy1
 ARG OR=/usr/local/openresty
-# 1 = install from openresty.org (matches the ubuntu default above)
-# 0 = the base already carries it
-ARG INSTALL_OPENRESTY=1
+# 1 = install from openresty.org (use with BASE=ubuntu:22.04)
+# 0 = the base already carries it (the default base does)
+ARG INSTALL_OPENRESTY=0
+# Tools operators and probes run inside the container (curl for health checks and
+# debugging, ip / ps for triage). The upstream image ships without them. Installed only
+# on the INSTALL_OPENRESTY=0 path; the openresty.org path installs them itself.
+ARG EXTRA_PACKAGES="ca-certificates curl iproute2 procps"
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN set -eux; \
     if [ "${INSTALL_OPENRESTY}" != "1" ]; then \
         echo "INSTALL_OPENRESTY=${INSTALL_OPENRESTY}: using OpenResty from the base image"; \
+        if [ -n "${EXTRA_PACKAGES}" ]; then \
+            apt-get update; \
+            apt-get install -y --no-install-recommends ${EXTRA_PACKAGES}; \
+            rm -rf /var/lib/apt/lists/*; \
+        fi; \
     else \
         apt-get update; \
         apt-get install -y --no-install-recommends \
