@@ -8,7 +8,7 @@
 # 覆盖:alpha钳位 / P20(低尾非均值) / 少样本P20 / 桶溢出 / 限流+半开探测 / 窗口折叠 /
 #   每模型阈值(peers_by_model) / 非流式入账 / 分母含prefill / 错误不喂 / toggle / 空窗保持+TTL过期 /
 #   正常放行 / 在线阈值 / no-usage fail-open+nousage / min_tokens边界 / min_decode边界 /
-#   gmatch末匹配(fix#3 decoy) / opt-in未配不限流+warning。
+#   gmatch末匹配(fix#3 decoy) / opt-in未配不限流+warning / Responses API usage capture (TP20).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ENGINE="${ENGINE:-$HERE/../session_base.conf}"; MOCK="${MOCK:-$HERE/mock_vllm_sse.py}"
@@ -204,6 +204,25 @@ read act lim src < <(curl -s "$NO/_tps_status" | python3 -c \
 # 不能靠比数值判断来源(route "s" 若哪天配成 20 就会跟全局默认撞上,详见 route.lua 的 tps_limit_explicit)
 src_s=$(curl -s "$S/_tps_status" | python3 -c "import sys,json;print(json.load(sys.stdin).get('tps_limit_source'))")
 [ "$src_s" = "route" ] && ok "TP19b 显式配置的路由 source=route" || no "TP19b source=$src_s(期望 route)"
+
+# TP20 Responses API (/v1/responses): usage sits in response.completed BEFORE the echoed
+# output, here ~4 KB from the end (token_bytes=200 x 20 tokens), outside the 2 KB tail.
+# The captured usage object must still yield output_tokens: nousage stays put and the
+# ewma lands at the slow-stream rate (~20 tok/s). Before the capture: nousage +7, ewma empty.
+fireR(){ curl -s -o /dev/null -w "%{http_code}" -N -H "$A" -H "$H" \
+    -d "{\"model\":\"x\",\"stream\":${3:-true},\"chunk_delay_ms\":$2,\"max_output_tokens\":20,\"token_bytes\":200,\"prefill_delay_ms\":20,\"input\":\"hi\"}" \
+    "$1/v1/responses"; }
+expire; n0=$(nu $S); align; for i in 1 2 3 4 5 6; do ( fireR $S 50 >/dev/null ) & done; wait; sleep 4; fireR $S 50 >/dev/null; sleep 1
+n1=$(nu $S); v=$(ev $S)
+{ [ "$n1" = "$n0" ] && [ -n "$v" ] && awk "BEGIN{exit !($v>0 && $v<=80)}"; } \
+  && ok "TP20 Responses stream: output_tokens read from captured usage, nousage $n0→$n1, ewma=$v" \
+  || no "TP20 nousage $n0→$n1 ewma='$v' (want unchanged nousage, ewma ~20)"
+# TP20b non-stream Responses body: usage before a 4 KB output, same rule
+expire; n0=$(nu $S); align; for i in 1 2 3 4 5 6; do ( fireR $S 50 false >/dev/null ) & done; wait; sleep 4; fireR $S 50 false >/dev/null; sleep 1
+n1=$(nu $S); v=$(ev $S)
+{ [ "$n1" = "$n0" ] && [ -n "$v" ]; } \
+  && ok "TP20b Responses non-stream: nousage $n0→$n1, ewma=$v" \
+  || no "TP20b nousage $n0→$n1 ewma='$v'"
 
 echo ""
 echo "================ TPS 套件: PASS=$P FAIL=$F ================"

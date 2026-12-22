@@ -11,6 +11,9 @@ Mock vLLM backend for OpenResty body-log + routing stress tests.
                 → （可选）usage chunk → [DONE]
   POST /v1/completions
        - text_completion 格式（choices[].text 或非流的 message-less 格式）
+  POST /v1/responses  (OpenAI Responses API)
+       - non-stream: a response object; stream: response.created / in_progress /
+         output_text.delta / response.completed (usage, then the echoed output)
   POST /v1/messages   (Anthropic)
        - 非流：单 JSON，content[]={type:"text",text:...} 或 thinking 块
        - 流式：message_start / content_block_start / content_block_delta / content_block_stop
@@ -522,6 +525,83 @@ async def messages(request: web.Request):
         stats["in_flight"] -= 1
 
 
+# -- /v1/responses (OpenAI Responses API) ------------------------------------
+# Shape as vLLM/sglang send it: response.created / response.in_progress carry
+# "usage": null and an empty output; text streams as response.output_text.delta;
+# the response.completed frame holds usage and THEN echoes the whole output, so
+# usage ends up far from the end of the stream (a median ~15 KB on production
+# traffic). "token_bytes" in the body widens each token to push it further.
+def _responses_event(etype: str, payload: dict) -> bytes:
+    payload = dict(payload, type=etype)
+    return f"event: {etype}\n".encode() + _sse(json.dumps(payload))
+
+
+def _responses_obj(rid: str, model: str, created: int, status: str, usage, text: str) -> dict:
+    output = []
+    if text:
+        output = [{"type": "message", "id": "msg_" + rid[5:], "status": "completed",
+                   "role": "assistant",
+                   "content": [{"type": "output_text", "text": text, "annotations": []}]}]
+    # usage before output, as on the wire: the echoed output trails it
+    return {"id": rid, "object": "response", "created_at": created, "model": model,
+            "status": status, "usage": usage, "output": output}
+
+
+async def responses(request: web.Request):
+    """OpenAI /v1/responses (stream + non-stream)"""
+    app = request.app
+    stats = app["stats"]
+    stats["req_count"] += 1
+    stats["in_flight"] += 1
+    try:
+        body, model, sid, out_len, chunk_delay, prefill_delay = await _read_params(request)
+        if body.get("max_output_tokens"):
+            out_len = int(body["max_output_tokens"])
+        stream = body.get("stream", False)
+        unit = _CONTENT_TOKEN * max(1, int(body.get("token_bytes") or 1))
+        rid = "resp_" + uuid.uuid4().hex[:16]
+        created = int(time.time())
+        inp = body.get("input")
+        input_tokens = max(1, len(json.dumps(inp if inp is not None else "")) // 4)
+        usage = {"input_tokens": input_tokens, "output_tokens": out_len,
+                 "total_tokens": input_tokens + out_len,
+                 "output_tokens_details": {"reasoning_tokens": 0}}
+        if app.get("cached_tokens") is not None:
+            usage["input_tokens_details"] = {"cached_tokens": app["cached_tokens"]}
+        text = unit * out_len
+
+        if not stream:
+            await asyncio.sleep(prefill_delay + chunk_delay * out_len)
+            return web.json_response(_responses_obj(rid, model, created, "completed", usage, text),
+                                     headers={"X-Mock-Peer": app["name"]})
+
+        resp = web.StreamResponse(status=200, headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache", "X-Mock-Peer": app["name"],
+        })
+        await resp.prepare(request)
+        seq = 0
+        for et in ("response.created", "response.in_progress"):
+            await resp.write(_responses_event(et, {"sequence_number": seq, "response":
+                _responses_obj(rid, model, created, "in_progress", None, "")}))
+            seq += 1
+        if prefill_delay > 0:
+            await asyncio.sleep(prefill_delay)
+        for _ in range(out_len):
+            await resp.write(_responses_event("response.output_text.delta", {
+                "sequence_number": seq, "item_id": "msg_" + rid[5:], "output_index": 0,
+                "content_index": 0, "delta": unit}))
+            seq += 1
+            if chunk_delay > 0:
+                await asyncio.sleep(chunk_delay)
+        await resp.write(_responses_event("response.completed", {"sequence_number": seq, "response":
+            _responses_obj(rid, model, created, "completed", usage, text)}))
+        await resp.write_eof()
+        return resp
+    finally:
+        stats["in_flight"] -= 1
+
+
 # -- app factory --------------------------------------------------------------
 def make_app(args):
     app = web.Application(client_max_size=10 * 1024 * 1024)  # 10 MB request body
@@ -542,6 +622,7 @@ def make_app(args):
     app.router.add_post("/v1/chat/completions", chat_completions)
     app.router.add_post("/v1/completions", completions)
     app.router.add_post("/v1/messages", messages)
+    app.router.add_post("/v1/responses", responses)
     return app
 
 

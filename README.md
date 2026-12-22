@@ -265,7 +265,7 @@ spec:
 
 | handler | what it does |
 |---|---|
-| `strip_actual_usage` | removes the `actual_usage` some sglang builds return next to `usage` (a second token count, e.g. with different `cached_tokens`), at both placements those builds use: the top level, and inside each entry of `choices`. Measured on a recent sglang build (2026-11), a stream carries it inside `choices[0]` on the frame with `finish_reason` and at the top level on the trailing `"choices":[]` frame, so covering one placement alone leaves the field reaching clients. Nothing else is touched -- note `vllm_format`'s own `actual_usage` entry is a top-level drop, so a route that needs every frame shape covered names this handler. |
+| `strip_actual_usage` | removes the `actual_usage` some sglang builds return next to `usage` (a second token count, e.g. with different `cached_tokens`), at every placement those builds use: the top level, inside each entry of `choices`, and inside the `response` object of a Responses API stream event. Measured on a recent sglang build (2026-11), a Chat Completions stream carries it inside `choices[0]` on the frame with `finish_reason` and at the top level on the trailing `"choices":[]` frame, so covering one placement alone leaves the field reaching clients. A `/v1/responses` stream carries it in `response.completed` (or `response.incomplete`) at `response.actual_usage`; a non-streaming Responses reply has it at the top level. `/v1/messages` replies do not carry it. Nothing else is touched -- note `vllm_format`'s own `actual_usage` entry is a top-level drop, so a route that needs every frame shape covered names this handler. |
 | `vllm_format` | normalizes vLLM's response shape: drops vLLM's placeholder fields when they are null (`prompt_token_ids`, `prompt_logprobs`, `logprobs`, `token_ids`, `refusal`, `annotations`, ...), always drops `stop_reason`, `service_tier`, `system_fingerprint`, `kv_transfer_params`, `ec_transfer_params` and the **top-level** `actual_usage` (only that placement -- on a backend that also puts it inside `choices` this handler leaves that copy in place, so pick `strip_actual_usage` if the field has to be gone from every frame shape), and renames `reasoning` to `reasoning_content` and `created_cache_tokens` to `cache_write_tokens`. |
 
 How it behaves:
@@ -339,6 +339,13 @@ Hot toggles (bound to 127.0.0.1) change behaviour without a reload:
 `/_ttft_toggle`, `/_ttft_limit`, `/_tps_toggle`, `/_tps_limit`, `/_bodylog_toggle`,
 `/_reject_rules_toggle`, `/_cch_strip_toggle`, `/_kimi_normalize_toggle`,
 `/_include_usage_toggle`, `/_rate_limit_toggle`.
+
+`/_include_usage_toggle` controls the `stream_options.include_usage=true` injection, which applies to
+streaming `/v1/chat/completions` requests only: `/v1/responses` and `/v1/messages` always report usage
+and do not define that field. `/v1/completions` does define it but is left out on purpose (it carries no
+traffic); add it to `USAGE_INJECT_URIS` in `lua/reqtransform.lua` if that changes. The match is exact and
+safe for path-routed requests: the dispatch server strips the `/<route>` prefix before the route's own
+server sees the request.
 
 **Rate-limit master switch.** One switch turns off all three load-based 429s: concurrency (the
 static pool limit or the adaptive one, including `session_prio`'s per-turn shares), TTFT
