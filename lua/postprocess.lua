@@ -162,15 +162,20 @@ function _G.do_postprocess_header(opts)
                 keep = k and true or false
             end
         end
+        local sctx = {}
         if keep then
-            local sctx = {}
             if h.header then
-                local ok, err = pcall(h.header, sctx, opts)
+                local ok, ret = pcall(h.header, sctx, opts)
                 if not ok then
                     -- fail open: a broken handler must not break the response headers.
-                    ngx.log(ngx.ERR, "postprocess header handler error: ", err)
+                    ngx.log(ngx.ERR, "postprocess header handler error: ", ret)
+                    keep = false
+                elseif ret == false then
+                    keep = false        -- the handler has nothing to do on this response
                 end
             end
+        end
+        if keep then
             stages[#stages + 1] = { h = h, ctx = sctx }
             -- If the body length will change, drop Content-Length so nginx switches to
             -- chunked; a stale length truncates or hangs the client. Buffered handlers
@@ -383,6 +388,7 @@ local function json_rewrite_handler(rewrite_json, needle)
             local content_type = (ngx.header.content_type or ""):lower()
             ctx.pp_sse = content_type:find("text/event-stream", 1, true) ~= nil
             ctx.pp_json = not ctx.pp_sse and content_type:find("application/json", 1, true) ~= nil
+            return ctx.pp_sse or ctx.pp_json   -- other media types: stage off, Content-Length kept
         end,
         body = function(chunk, eof, ctx, opts)
             if ctx.pp_json then
@@ -441,57 +447,220 @@ end
 -- vllm_format: normalize vLLM's SSE frames and complete JSON responses.
 M.register("vllm_format", json_rewrite_handler(vllm_rewrite_json))
 
--- strip_actual_usage: drop the "actual_usage" object some sglang builds add next to "usage" (a second
--- token count that clients and billing should not see). The bodylog still records it: post-processing
--- runs after bodylog has captured the frame, and the listener reads the field at every placement this
--- function strips (top level, inside choices[], and inside a Responses event's "response" object). Nothing else is touched. A plain substring test runs first, so a frame without the
--- field is not decoded at all -- but note which frames DO carry it: the frame with finish_reason, the
--- trailing usage frame, and, when the client asks for continuous_usage_stats, every content frame.
-local function strip_actual_usage_json(payload)
-    if not payload:find('"actual_usage"', 1, true) then return payload end
-    local obj = cjson.decode(payload)
-    if type(obj) ~= "table" then return payload end
-    local changed = false
-    if obj.actual_usage ~= nil then
-        obj.actual_usage = nil
-        changed = true
-    end
-    -- The field has two independent placements, so covering only the top level let it reach clients.
-    -- Measured on a recent sglang build (2026-11): in a stream the frame carrying finish_reason holds
-    -- the real usage AND actual_usage INSIDE choices[0] with nothing at the top level, and only the
-    -- trailing "choices":[] frame puts them at the top level. On that build the top-level-only version
-    -- matched the needle on the finish frame, paid for a decode, found nothing to remove and passed
-    -- actual_usage straight through. A non-streaming response on the same build carries both at the top
-    -- level only, so neither placement implies the other.
-    local choices = obj.choices
-    if type(choices) == "table" then
-        for _, ch in ipairs(choices) do
-            if type(ch) == "table" and ch.actual_usage ~= nil then
-                ch.actual_usage = nil
-                changed = true
+-- strip_actual_usage: drop the "actual_usage" member some sglang builds add next to "usage" (a second
+-- token count for the engine's own accounting, which clients and billing should not see). The bodylog
+-- still records it: post-processing runs after bodylog has captured the frame.
+--
+-- It is removed TEXTUALLY: the member (and one separating comma) is cut out and every other byte goes
+-- out exactly as the engine sent it. A decode/re-encode would not be faithful -- cjson keeps at most
+-- 16 significant digits (big integers become 1.2e+17), escapes "/" as "\/" and reorders keys -- and
+-- since this handler is on by default, that would change the numbers every client sees.
+--
+-- Only these placements are removed (a member of that name anywhere else is left alone):
+--   * the top level of the document                         (chat frames, non-stream replies)
+--   * each element of the top-level "choices" array         (the sglang finish frame)
+--   * the top-level "response" object                       (Responses API terminal events)
+--
+-- The scanner is streaming. It holds back only what it cannot decide yet: a separating comma and the
+-- following key (until the key is complete), and the member being dropped (until it ends, so a
+-- document that turns out to be malformed is emitted unchanged). Everything else is emitted as it
+-- arrives, so a non-stream JSON reply is no longer buffered until eof.
+local AU_KEY = '"actual_usage"'
+local find, sub, concat = string.find, string.sub, table.concat
+
+local function au_new()
+    return { stack = {}, in_str = false, esc = false, expect = false, curkey = nil,
+             pc = nil,       -- held separator: { "," , whitespace... }
+             key = nil,      -- held key being read at a member start
+             drop = nil,     -- { depth = d, buf = {...} } while dropping a member
+             done = false,   -- json mode: the document is closed, the rest passes through
+             started = false }
+end
+
+-- Is a member of the object on top of `stack` at one of the placements above?
+local function au_target(stack)
+    local n = #stack
+    if n == 1 then return true end
+    if n == 2 then return stack[2].key == "response" end
+    if n == 3 then return stack[2].key == "choices" and not stack[2].obj and stack[3].obj end
+    return false
+end
+
+-- Feed s to the scanner. Emitted pieces are appended to out. sse=true: s is one complete SSE line
+-- (several documents per stream, each on its own line); sse=false: s is part of one JSON body.
+local function au_feed(st, s, out, sse)
+    local stack, n, i, rs = st.stack, #s, 1, 1
+    -- the current sink for plain bytes: the drop buffer while dropping, else out
+    local function sink() return st.drop and st.drop.buf or out end
+    local function flush(to) if to > rs - 1 then local t = sink(); t[#t + 1] = sub(s, rs, to) end end
+    while i <= n do
+        if st.done then break end
+        if st.in_str and st.esc then                      -- the byte a chunk-final backslash escaped
+            st.esc = false
+            i = i + 1
+        elseif st.in_str then
+            local j = find(s, '["\\]', i)
+            if not j then i = n + 1; break end            -- string goes on in the next chunk
+            if byte(s, j) == 92 then                       -- backslash: skip the escaped byte
+                if j == n then st.esc = true; i = n + 1 else i = j + 2 end
+            else                                          -- closing quote
+                st.in_str = false
+                i = j + 1
+                if st.key then                            -- a member key is complete
+                    st.key[#st.key + 1] = sub(s, rs, j)
+                    rs = i
+                    local k = concat(st.key)
+                    st.key = nil
+                    local top = stack[#stack]
+                    if k == AU_KEY and au_target(stack) then
+                        st.drop = { depth = #stack, buf = { k } }  -- pc stays held for the next member
+                    else
+                        if st.pc then out[#out + 1] = concat(st.pc); st.pc = nil end
+                        out[#out + 1] = k
+                        top.emitted = top.emitted + 1
+                        st.curkey = sub(k, 2, -2)
+                    end
+                end
+            end
+        else
+            local b = byte(s, i)
+            local depth = #stack
+            if depth == 0 then
+                if b == 123 and (sse or not st.started) then       -- "{" opens a document
+                    st.started = true
+                    stack[1] = { obj = true, emitted = 0 }
+                    st.expect, st.curkey = true, nil
+                elseif not sse and not is_space(b) and not st.started then
+                    st.done = true                        -- not an object: pass through
+                end
+                i = i + 1
+                if sse and #stack == 0 then i = find(s, "{", i, true) or n + 1 end  -- skip to a document
+            elseif st.expect and is_space(b) then
+                if st.skipws then                         -- after a dropped member's comma: drop it too
+                    flush(i - 1); rs = i + 1
+                elseif st.pc then flush(i - 1); st.pc[#st.pc + 1] = sub(s, i, i); rs = i + 1 end
+                i = i + 1
+            elseif st.expect and b == 34 then             -- a member key starts
+                flush(i - 1)
+                st.key = { }
+                st.skipws = false
+                rs = i
+                st.in_str, st.expect = true, false
+                i = i + 1
+            elseif b == 34 then
+                st.in_str = true
+                i = i + 1
+            elseif b == 123 or b == 91 then               -- { [
+                local parent = stack[depth]
+                stack[depth + 1] = { obj = (b == 123), emitted = 0,
+                                     key = parent.obj and st.curkey or nil }
+                st.curkey = nil
+                st.expect = (b == 123) and not st.drop    -- no member logic inside a dropped value
+                i = i + 1
+            elseif b == 125 or b == 93 then               -- } ]
+                if st.drop and st.drop.depth == depth then          -- the dropped member was last
+                    flush(i - 1); st.drop = nil; rs = i
+                end
+                if not st.drop then st.pc, st.skipws = nil, false end   -- its held separator goes too
+                stack[depth] = nil
+                st.expect, st.curkey = false, nil
+                i = i + 1
+                if depth == 1 and not sse then st.done = true end
+            elseif b == 44 then                           -- ,
+                local top = stack[depth]
+                if st.drop and st.drop.depth == depth then          -- end of the dropped member
+                    flush(i - 1); st.drop = nil; rs = i + 1         -- discard it and this comma
+                    st.expect, st.skipws = true, true
+                elseif st.drop then
+                    -- a comma inside the dropped value: part of what is dropped
+                elseif top.obj then
+                    flush(i - 1); st.pc = { "," }; rs = i + 1        -- hold until the next key
+                    st.expect = true
+                end
+                st.curkey = nil
+                i = i + 1
+            else
+                -- Nothing to decide until the next structural byte: jump there. Inside an array a
+                -- comma separates elements, not members, so it is skipped too (number arrays such as
+                -- embeddings are mostly commas).
+                local j = find(s, stack[depth].obj and '[{}%[%]",]' or '[{}%[%]"]', i + 1)
+                i = j or n + 1
             end
         end
     end
-    -- Responses API stream: the usage-bearing events (response.completed, response.incomplete) wrap
-    -- the whole response object, so actual_usage sits at obj.response.actual_usage. Measured on a
-    -- production cluster (2026-12): every Responses stream that carried it had it there and nowhere
-    -- else. A non-streaming Responses reply is the response object itself, covered by the top-level
-    -- check above.
-    local resp = obj.response
-    if type(resp) == "table" and resp.actual_usage ~= nil then
-        resp.actual_usage = nil
-        changed = true
+    if rs <= n then
+        local t
+        if st.key then t = st.key elseif st.done then t = out else t = sink() end
+        t[#t + 1] = sub(s, rs)
     end
-    -- Re-encoding a payload nothing was removed from would rewrite it for no reason (key order, number
-    -- formatting), so an unchanged body goes back byte-identical -- which is also where the needle
-    -- matching inside some unrelated string lands.
-    if not changed then return payload end
-    return cjson.encode(obj) or payload              -- fail open on an encode error
 end
-M.strip_actual_usage_json = strip_actual_usage_json  -- exposed for unit tests
 
--- The needle assumes the key is written plainly. A backend that escaped it in the JSON (e.g.
--- "actual\u005fusage") would have the field passed through -- as with post-processing off.
-M.register("strip_actual_usage", json_rewrite_handler(strip_actual_usage_json, '"actual_usage"'))
+-- Whatever is still held, emitted verbatim (malformed or truncated input: fail open).
+local function au_flush_held(st, out)
+    if st.pc then out[#out + 1] = concat(st.pc); st.pc = nil end
+    if st.key then out[#out + 1] = concat(st.key); st.key = nil end
+    if st.drop then out[#out + 1] = concat(st.drop.buf); st.drop = nil end
+end
+
+-- One complete text (an SSE line, or a whole JSON body) -> the text without the member.
+-- Unchanged input comes back as the same string; a document left open (malformed) comes back unchanged.
+local function strip_actual_usage_text(text, sse)
+    if not find(text, AU_KEY, 1, true) then return text end
+    local st, out = au_new(), {}
+    au_feed(st, text, out, sse)
+    if #st.stack > 0 or st.in_str or st.key or st.drop then return text end
+    au_flush_held(st, out)
+    return concat(out)
+end
+M.strip_actual_usage_text = strip_actual_usage_text  -- exposed for unit tests
+
+M.register("strip_actual_usage", {
+    buffered = false,
+    rewrites_length = true,
+    accept_status = function(status) return status >= 200 and status < 300 end,
+    header = function(ctx)
+        local ct = (ngx.header.content_type or ""):lower()
+        ctx.sse = find(ct, "text/event-stream", 1, true) ~= nil
+        ctx.json = not ctx.sse and find(ct, "application/json", 1, true) ~= nil
+        return ctx.sse or ctx.json          -- other media types: stage off, Content-Length kept
+    end,
+    body = function(chunk, eof, ctx)
+        if ctx.json then
+            local st = ctx.au
+            if not st then st = au_new(); ctx.au = st end
+            local out = {}
+            if chunk and chunk ~= "" then
+                if st.done then return nil end
+                au_feed(st, chunk, out, false)
+            end
+            if eof then au_flush_held(st, out) end
+            return concat(out)
+        end
+        -- SSE: whole lines only (a partial last line waits for the next chunk). A line without the
+        -- key is passed on as is; a chunk without it is not even split into lines.
+        local pending = (ctx.left or "") .. (chunk or "")
+        ctx.left = nil
+        if not find(pending, AU_KEY, 1, true) then
+            if eof or byte(pending, -1) == 10 then return pending end
+            local last, p = 0, find(pending, "\n", 1, true)
+            while p do last = p; p = find(pending, "\n", p + 1, true) end
+            ctx.left = sub(pending, last + 1)
+            return sub(pending, 1, last)
+        end
+        local out, pos = {}, 1
+        while true do
+            local nl = find(pending, "\n", pos, true)
+            if not nl then
+                local rest = sub(pending, pos)
+                if eof then out[#out + 1] = strip_actual_usage_text(rest, true)
+                else ctx.left = rest end
+                break
+            end
+            out[#out + 1] = strip_actual_usage_text(sub(pending, pos, nl), true)
+            pos = nl + 1
+        end
+        return concat(out)
+    end,
+})
 
 return M
