@@ -21,8 +21,8 @@
 #   GOPROXY  - the default is a regional mirror; a GitHub runner needs the
 #              upstream proxy.
 #
-# The openresty image needs no overrides: its defaults (ubuntu:22.04 plus
-# INSTALL_OPENRESTY=1) are already the public path.
+# The openresty image needs no overrides: its default base (the upstream
+# openresty/openresty jammy image, pinned by digest) is already the public path.
 #
 # Multi-arch: each image is built once per platform on a runner of that
 # architecture (ubuntu-latest / ubuntu-24.04-arm), pushed by digest, and a merge job
