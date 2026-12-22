@@ -94,9 +94,15 @@ assert(not v_out:find("actual_usage", 1, true) and not v_out:find("system_finger
 assert(v_out:find('"choices":[]', 1, true), "vllm_format turned choices into an object: " .. v_out)
 
 -- 6. Each route gets only the handler it names.
-assert(pp.resolve({ postprocess = "strip_actual_usage" }) == pp.handlers.strip_actual_usage)
-assert(pp.resolve({ postprocess = "vllm_format" }) == pp.handlers.vllm_format)
+-- resolve returns the ordered handler list; no route value and no global default = off.
+local saved_default = _G.POSTPROCESS_DEFAULT
+_G.POSTPROCESS_DEFAULT = nil
+local r1 = pp.resolve({ postprocess = "strip_actual_usage" })
+assert(#r1 == 1 and r1[1] == pp.handlers.strip_actual_usage)
+local r2 = pp.resolve({ postprocess = "vllm_format" })
+assert(#r2 == 1 and r2[1] == pp.handlers.vllm_format)
 assert(pp.resolve({}) == nil)
+_G.POSTPROCESS_DEFAULT = saved_default
 
 -- ---------------------------------------------------------------------------
 -- 7-10. THE PER-CHOICE PLACEMENT.

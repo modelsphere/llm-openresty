@@ -44,9 +44,13 @@
 --       exceeds it, the framework gives up buffering, flushes what it has and
 --       passes the rest through un-transformed (fail-open, logged).
 --
--- Route opt: opts.postprocess = "<name>" selects the handler for that route (one
--- handler per route). Global fallback: _G.POSTPROCESS_DEFAULT = "<name>". nil in
--- both = off. Built-in handlers (bottom of this file):
+-- Route opt: opts.postprocess names the handlers for that route -- one name, or a list
+-- ("a,b" / "a b" / a Lua table), applied in order: each handler gets the previous
+-- one's output. A route value REPLACES the global default, it is not merged with it;
+-- "off" (or "none", or an empty string) turns post-processing off for the route.
+-- Global fallback: _G.POSTPROCESS_DEFAULT, same syntax (session_base.conf sets it
+-- to "strip_actual_usage"). Unknown names are logged and skipped. Built-in handlers
+-- (bottom of this file):
 --   vllm_format        -- normalize vLLM's response quirks (includes dropping actual_usage)
 --   strip_actual_usage -- drop the actual_usage some sglang builds add, at every placement
 --                         they use: top level, inside each choice, and inside the "response"
@@ -67,8 +71,7 @@ local json_null = (require "cjson").null
 M.DEFAULT_MAX_BUFFER = 8 * 1024 * 1024   -- 8 MiB
 
 -- Global config knob, read lazily by resolve(): _G.POSTPROCESS_DEFAULT is the
--- fallback handler name and is nil (off) unless a session/route conf sets it.
--- Intentionally not assigned here -- reading an unset global already yields nil.
+-- fallback handler list used when a route sets no postprocess of its own.
 
 -- Registry: name -> handler table. Guarded so a reload/re-require keeps entries.
 M.handlers = M.handlers or {}
@@ -86,122 +89,163 @@ function M.register(name, handler)
     return handler
 end
 
--- Resolve which handler applies to this request: route opt wins, then the global
--- default. Returns the handler table, or nil when post-processing is off.
+-- Parse a postprocess spec into an ordered list of handler names (duplicates dropped).
+-- nil = the spec is absent; {} = explicitly off. Results are cached per spec string:
+-- specs come from route conf and the global default, so there are only a handful.
+local OFF = { off = true, none = true }
+local parsed_cache = {}
+local function parse_spec(spec)
+    if spec == nil then return nil end
+    if type(spec) == "table" then
+        local names, seen = {}, {}
+        for _, n in ipairs(spec) do
+            if type(n) == "string" and n ~= "" and not OFF[n] and not seen[n] then
+                seen[n] = true; names[#names + 1] = n
+            end
+        end
+        return names
+    end
+    if type(spec) ~= "string" then return nil end
+    local hit = parsed_cache[spec]
+    if hit then return hit end
+    local names, seen = {}, {}
+    for n in spec:gmatch("[^,%s]+") do
+        if OFF[n] then names, seen = {}, {}; break end   -- "off" anywhere = off
+        if not seen[n] then seen[n] = true; names[#names + 1] = n end
+    end
+    parsed_cache[spec] = names
+    return names
+end
+M.parse_spec = parse_spec   -- exposed for unit tests
+
+-- Resolve which handlers apply to this request: the route opt wins, then the global
+-- default. Returns an ordered list of handler tables, or nil when post-processing is off.
+local warned = {}
 local function resolve(opts)
-    local name = (opts and opts.postprocess) or _G.POSTPROCESS_DEFAULT
-    if not name then return nil end
-    return M.handlers[name]
+    local names = parse_spec(opts and opts.postprocess)
+    if names == nil then names = parse_spec(_G.POSTPROCESS_DEFAULT) end
+    if not names or #names == 0 then return nil end
+    local list = {}
+    for _, n in ipairs(names) do
+        local h = M.handlers[n]
+        if h then
+            list[#list + 1] = h
+        elseif not warned[n] then
+            warned[n] = true
+            ngx.log(ngx.ERR, "postprocess: unknown handler '", n, "', skipped")
+        end
+    end
+    if #list == 0 then return nil end
+    return list
 end
 M.resolve = resolve   -- exposed for unit tests
 
--- header_filter phase: pick the handler once and stash it on ngx.ctx so the body
--- phase does not re-resolve per chunk. Apply the status gate and Content-Length
--- handling, then let the handler touch response headers.
+-- header_filter phase: pick the handlers once and stash them on ngx.ctx so the body
+-- phase does not re-resolve per chunk. Each handler that passes its status gate
+-- becomes a stage with its OWN ctx table: handlers keep per-response state there
+-- (e.g. a half line held back for the next chunk), and two stages must not share it.
+-- The handler still sees ngx.ctx through ngx itself.
 function _G.do_postprocess_header(opts)
-    local h = resolve(opts)
-    if not h then return end            -- off for this route -> no-op
+    local list = resolve(opts)
+    if not list then return end         -- off for this route -> no-op
 
-    -- Status gate: a handler may restrict itself (e.g. only rewrite 2xx bodies).
-    if h.accept_status then
-        local ok, keep = pcall(h.accept_status, ngx.status)
-        if not ok then
-            ngx.log(ngx.ERR, "postprocess accept_status error: ", keep)
-            return                      -- fail open: don't post-process on a broken gate
+    local stages, drop_length = {}, false
+    for _, h in ipairs(list) do
+        local keep = true
+        -- Status gate: a handler may restrict itself (e.g. only rewrite 2xx bodies).
+        if h.accept_status then
+            local ok, k = pcall(h.accept_status, ngx.status)
+            if not ok then
+                ngx.log(ngx.ERR, "postprocess accept_status error: ", k)
+                keep = false            -- fail open: skip a handler with a broken gate
+            else
+                keep = k and true or false
+            end
         end
-        if not keep then return end     -- gated out for this status
-    end
-
-    local ctx = ngx.ctx
-    ctx.postprocess = h
-    ctx.postprocess_opts = opts
-
-    -- If the body length will change, drop Content-Length so nginx switches to
-    -- chunked; a stale length truncates or hangs the client. Buffered handlers
-    -- reconstruct the whole body, so treat them as length-changing.
-    if h.rewrites_length or h.buffered then
-        ngx.header.content_length = nil
-    end
-
-    if h.header then
-        local ok, err = pcall(h.header, ctx, opts)
-        if not ok then
-            -- fail open: a broken handler must not break the response headers.
-            ngx.log(ngx.ERR, "postprocess header handler error: ", err)
+        if keep then
+            local sctx = {}
+            if h.header then
+                local ok, err = pcall(h.header, sctx, opts)
+                if not ok then
+                    -- fail open: a broken handler must not break the response headers.
+                    ngx.log(ngx.ERR, "postprocess header handler error: ", err)
+                end
+            end
+            stages[#stages + 1] = { h = h, ctx = sctx }
+            -- If the body length will change, drop Content-Length so nginx switches to
+            -- chunked; a stale length truncates or hangs the client. Buffered handlers
+            -- reconstruct the whole body, so treat them as length-changing.
+            if h.rewrites_length or h.buffered then drop_length = true end
         end
     end
+    if #stages == 0 then return end
+    ngx.ctx.postprocess = stages
+    ngx.ctx.postprocess_opts = opts
+    if drop_length then ngx.header.content_length = nil end
 end
 
--- body_filter phase: runs once per output chunk. Only active when the header
--- phase selected a handler. Fail-open everywhere: any handler error, bad return,
--- or an over-cap body leaves the original bytes flowing to the client.
-function _G.do_postprocess_body(opts)
-    local ctx = ngx.ctx
-    local h = ctx.postprocess
-    if not h then return end            -- header phase selected nothing -> pass through
-
-    local chunk = ngx.arg[1]
-    local eof   = ngx.arg[2]
-
+-- One stage on one chunk: returns the chunk to hand to the next stage. Fail-open
+-- everywhere: any handler error, bad return, or an over-cap body leaves that stage's
+-- input flowing on unchanged.
+local function run_stage(st, chunk, eof, opts)
+    local h, sctx = st.h, st.ctx
     if h.buffered then
         -- Once we've given up on buffering (over cap), let the rest stream through.
-        if ctx.postprocess_overflow then return end
-
-        local buf = ctx.postprocess_buf
-        if not buf then
-            buf = {}
-            ctx.postprocess_buf = buf
-            ctx.postprocess_buf_size = 0
-        end
+        if sctx.overflow then return chunk end
+        local buf = sctx.buf
+        if not buf then buf = {}; sctx.buf = buf; sctx.size = 0 end
         if chunk and chunk ~= "" then
             buf[#buf + 1] = chunk
-            ctx.postprocess_buf_size = ctx.postprocess_buf_size + #chunk
+            sctx.size = sctx.size + #chunk
         end
-
         local cap = h.max_buffer or M.DEFAULT_MAX_BUFFER
-        if ctx.postprocess_buf_size > cap then
+        if sctx.size > cap then
             -- Too big to hold safely: flush everything buffered so far (including
             -- this chunk) and pass the remainder through un-transformed.
             ngx.log(ngx.ERR, "postprocess: buffered body over ", cap,
                     " bytes; passing through un-transformed")
-            ctx.postprocess_overflow = true
-            ngx.arg[1] = table.concat(buf)
-            ctx.postprocess_buf = nil          -- free
-            return
+            sctx.overflow = true
+            sctx.buf = nil                     -- free
+            return table.concat(buf)
         end
-
-        ngx.arg[1] = ""                        -- suppress intermediate output
-        if eof then
-            local body = table.concat(buf)
-            local ok, out = pcall(h.body, body, true, ctx, opts)
-            if ok and type(out) == "string" then
-                ngx.arg[1] = out
-            else
-                if not ok then
-                    ngx.log(ngx.ERR, "postprocess body handler error: ", out)
-                elseif out ~= nil then
-                    ngx.log(ngx.ERR, "postprocess body handler returned ", type(out),
-                            ", expected string|nil; emitting original")
-                end
-                ngx.arg[1] = body              -- fail open: emit the original body
-            end
+        if not eof then return "" end          -- suppress intermediate output
+        local body = table.concat(buf)
+        sctx.buf = nil
+        local ok, out = pcall(h.body, body, true, sctx, opts)
+        if ok and type(out) == "string" then return out end
+        if not ok then
+            ngx.log(ngx.ERR, "postprocess body handler error: ", out)
+        elseif out ~= nil then
+            ngx.log(ngx.ERR, "postprocess body handler returned ", type(out),
+                    ", expected string|nil; emitting original")
         end
-        return
+        return body                            -- fail open: emit the original body
     end
 
-    -- Streaming: transform this chunk in place.
-    local ok, out = pcall(h.body, chunk, eof, ctx, opts)
+    -- Streaming: transform this chunk.
+    local ok, out = pcall(h.body, chunk, eof, sctx, opts)
     if not ok then
         ngx.log(ngx.ERR, "postprocess body handler error: ", out)   -- fail open
-        return
+        return chunk
     end
-    if out == nil then return end              -- nil = leave chunk unchanged
-    if type(out) == "string" then
-        ngx.arg[1] = out
-    else
-        ngx.log(ngx.ERR, "postprocess body handler returned ", type(out),
-                ", expected string|nil; leaving chunk unchanged")
+    if out == nil then return chunk end        -- nil = leave chunk unchanged
+    if type(out) == "string" then return out end
+    ngx.log(ngx.ERR, "postprocess body handler returned ", type(out),
+            ", expected string|nil; leaving chunk unchanged")
+    return chunk
+end
+
+-- body_filter phase: runs once per output chunk. Only active when the header phase
+-- selected at least one stage. The chunk goes through the stages in order; an empty
+-- chunk (a stage still buffering) still flows on, so later stages see every eof.
+function _G.do_postprocess_body(opts)
+    local stages = ngx.ctx.postprocess
+    if not stages then return end       -- header phase selected nothing -> pass through
+    local chunk, eof = ngx.arg[1], ngx.arg[2]
+    for i = 1, #stages do
+        chunk = run_stage(stages[i], chunk, eof, opts)
     end
+    ngx.arg[1] = chunk
 end
 
 -- ---- handlers -----------------------------------------------------------
