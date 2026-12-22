@@ -251,7 +251,7 @@ function _G.register_route(name, opts_factory)
         opts.reject_all_status = st or 429
         raw = opts.reject_all_retry_after
         local ra = tonumber(raw)
-        if raw ~= nil and not (ra and ra >= 0) then
+        if raw ~= nil and not (ra and ra >= 0 and ra < math.huge) then   -- "inf" passes tonumber
             ngx.log(ngx.ERR, "[", name, "] reject_all_retry_after=", tostring(raw),
                     " is not a number of seconds - no Retry-After header")
             ra = nil

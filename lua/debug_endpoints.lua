@@ -602,7 +602,11 @@ local function reject_all_view(opts)
         status           = opts.reject_all_status,
         retry_after      = opts.reject_all_retry_after,
         message          = opts.reject_all_message,
-        rejected         = ctl and (ctl:get("reject_all_hits") or 0) or 0,   -- since worker start; survives reload
+        -- until the openresty process restarts (survives reloads), like reject_stat
+        rejected         = ctl and (ctl:get("reject_all_hits") or 0) or 0,
+        -- the runtime override and the count live in this instance's shared memory: with several
+        -- openresty replicas, each has its own
+        scope            = "this instance",
         ctl_dict_declared = ctl and true or false,
     }
 end

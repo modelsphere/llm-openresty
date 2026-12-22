@@ -33,8 +33,8 @@ srv=$(grep -n "^server {" "$ENGINE"|head -1|cut -d: -f1); end=$(awk -v s="$srv" 
 sed -n "${start},${end}p" "$ENGINE" > "$PREFIX/initblock.conf"
 source "$HERE/lib_initblock.sh"; prepend_lua_path "$PREFIX/initblock.conf" "$HERE/../lua"
 
-ROUTES="on cu of fl dd bd ak"
-port_of(){ case $1 in on) echo 19620;; cu) echo 19621;; of) echo 19622;; fl) echo 19623;; dd) echo 19624;; bd) echo 19625;; ak) echo 19626;; esac; }
+ROUTES="on cu of fl dd bd ak bi"
+port_of(){ case $1 in on) echo 19620;; cu) echo 19621;; of) echo 19622;; fl) echo 19623;; dd) echo 19624;; bd) echo 19625;; ak) echo 19626;; bi) echo 19627;; esac; }
 {
 cat <<'EOF'
 worker_processes 1; error_log logs/error.log warn; pid logs/nginx.pid;
@@ -60,6 +60,7 @@ cat <<'EOF'
     _G.register_route("dd", function() return R({peers={{"127.0.0.1",28979,"dead"}}, reject_all=true}) end)
     _G.register_route("bd", function() return R({peers=live, reject_all="maybe", reject_all_status="abc",
                                                  reject_all_retry_after=-5}) end)
+    _G.register_route("bi", function() return R({peers=live, reject_all=true, reject_all_retry_after="inf"}) end)
     _G.register_route("ak", function() return R({peers=live, reject_all=true, api_keys={["sk-good"]="tester"}}) end)
   }
 EOF
@@ -116,6 +117,8 @@ c=$(chat bd); [ "$c" = 200 ] && [ "$(st bd "d['on'], d['source'], d['status'], d
 grep -q "reject_all_status=abc is not an HTTP status" "$PREFIX/logs/error.log" && grep -q "reject_all_retry_after=-5" "$PREFIX/logs/error.log" \
   && ok "R9 bd: both bad values logged" || no "R9 bd: not logged"
 
+c=$(chat bi); [ "$c" = 429 ] && [ -z "$(retry_after)" ] && ok "R9 bi: reject_all_retry_after=inf -> no Retry-After" || no "R9 bi: $c ra=$(retry_after)"
+[ "$(st on "d['scope']")" = "this instance" ] && ok "R9 status says the override is per instance" || no "R9 scope: $(st on "d.get('scope')")"
 c=$(chat ak 0 sk-bad); [ "$c" = 401 ] && ok "R10 ak: bad key -> 401 even though the route is closed" || no "R10 ak bad key: $c"
 c=$(chat ak 0 sk-good); [ "$c" = 429 ] && ok "R10 ak: good key -> 429" || no "R10 ak good key: $c"
 
