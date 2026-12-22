@@ -483,8 +483,14 @@ M.register("vllm_format", json_rewrite_handler(vllm_rewrite_json))
 --
 -- The scanner is streaming. It holds back only what it cannot decide yet: a separating comma and the
 -- following key (until the key is complete), and the member being dropped (until it ends, so a
--- document that turns out to be malformed is emitted unchanged). Everything else is emitted as it
--- arrives, so a non-stream JSON reply is no longer buffered until eof.
+-- document cut off inside that member is emitted unchanged). Everything else is emitted as it
+-- arrives, so a non-stream JSON reply is no longer buffered until eof. On malformed input other than
+-- that, the output may differ in separators (e.g. a trailing comma before "}" is dropped).
+--
+-- Known limits: a key written with escapes ("actual\u005fusage") is not matched; an SSE document
+-- spread over several "data:" lines is never complete on one line and passes through (no engine
+-- sends that); an SSE line longer than M.SSE_HOLD_MAX (1 MiB) is passed through unscanned, so a
+-- Responses terminal event that large would keep the field -- a WARN is logged when that happens.
 local AU_KEY = '"actual_usage"'
 local find, sub, concat = string.find, string.sub, table.concat
 
