@@ -47,7 +47,8 @@
 -- Route opt: opts.postprocess names the handlers for that route -- one name, or a list
 -- ("a,b" / "a b" / a Lua table), applied in order: each handler gets the previous
 -- one's output. A route value REPLACES the global default, it is not merged with it;
--- "off" (or "none", or an empty string) turns post-processing off for the route.
+-- "off" (or "none", or an empty string) turns post-processing off for the route, wherever
+-- it appears in the list. A name listed twice runs once (the first time it is listed).
 -- Global fallback: _G.POSTPROCESS_DEFAULT, same syntax (session_base.conf sets it
 -- to "strip_actual_usage"). Unknown names are logged and skipped. Built-in handlers
 -- (bottom of this file):
@@ -99,7 +100,8 @@ local function parse_spec(spec)
     if type(spec) == "table" then
         local names, seen = {}, {}
         for _, n in ipairs(spec) do
-            if type(n) == "string" and n ~= "" and not OFF[n] and not seen[n] then
+            if OFF[n] then return {} end                     -- "off" anywhere = off, as in a string
+            if type(n) == "string" and n ~= "" and not seen[n] then
                 seen[n] = true; names[#names + 1] = n
             end
         end

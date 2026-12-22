@@ -45,6 +45,7 @@ assert(names("t_a,t_b") == "t_a|t_b")
 assert(names(" t_a ,  t_b t_a ") == "t_a|t_b")
 assert(names({ "t_b", "t_a", "t_b" }) == "t_b|t_a")
 assert(names("off") == "" and names("none") == "" and names("") == "" and names("t_a,off") == "")
+assert(names({ "t_a", "off" }) == "" and names({ "none" }) == "", "off in a table must match off in a string")
 assert(pp.parse_spec(nil) == nil)
 
 -- 2. Order: the list is applied left to right, each handler on the previous one's output.
@@ -65,8 +66,15 @@ _G.POSTPROCESS_DEFAULT = "t_a, t_b"
 assert(run({}, "text/plain", { "x" }) == "b(a(x))")
 _G.POSTPROCESS_DEFAULT = nil
 
--- 4. Each stage has its own ctx: the same handler twice keeps two counters.
+-- 4. A stage keeps its state across chunks, and two stages never share it: t_state and t_state2
+--    write the same ctx field, so a shared ctx would show 1,2 / 3,4 instead of 1,1 / 2,2.
+pp.register("t_state2", { body = function(c, eof, ctx)
+    ctx.n = (ctx.n or 0) + 1
+    if c == "" then return nil end
+    return c .. "@" .. ctx.n
+end })
 assert(run({ postprocess = { "t_state" } }, "text/plain", { "x", "y" }) == "x#1y#2")
+assert(run({ postprocess = "t_state,t_state2" }, "text/plain", { "x", "y" }) == "x#1@1y#2@2")
 
 -- 5. Status gates are per handler: a gated-out handler is skipped, the rest still run, and
 --    Content-Length is only dropped when a stage that rewrites length is active.
