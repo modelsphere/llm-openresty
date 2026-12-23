@@ -333,12 +333,12 @@ if a literal default in either list drifts from the engine.
 Read-only endpoints (no key required): `/_health_status`, `/_active_conns`,
 `/_cluster_avg`, `/_route_state`, `/_route_debug?sid=…`, `/_route_inspect`,
 `/_ttft_status`, `/_tps_status`, `/_429_status`, `/_bodylog_status`,
-`/_reject_rules_status`, `/_route_opts`, `/_rate_limit_status`.
+`/_reject_rules_status`, `/_route_opts`, `/_rate_limit_status`, `/_reject_all_status`.
 
 Hot toggles (bound to 127.0.0.1) change behaviour without a reload:
 `/_ttft_toggle`, `/_ttft_limit`, `/_tps_toggle`, `/_tps_limit`, `/_bodylog_toggle`,
 `/_reject_rules_toggle`, `/_cch_strip_toggle`, `/_kimi_normalize_toggle`,
-`/_include_usage_toggle`, `/_rate_limit_toggle`.
+`/_include_usage_toggle`, `/_rate_limit_toggle`, `/_reject_all_toggle`.
 
 `/_include_usage_toggle` controls the `stream_options.include_usage=true` injection, which applies to
 streaming `/v1/chat/completions` requests only: `/v1/responses` and `/v1/messages` always report usage
@@ -375,6 +375,27 @@ longer caps -- down under overload, up under pressure -- so switching back on ca
 429s until it settles. Likewise `session_prio`'s turn-1 hold flag is neither set nor released while
 the switch is off: a flag left set from before is re-evaluated by the first request after it comes
 back on (and it expires with the TTFT TTL in any case).
+
+**Refusing every request on a route (`reject_all`).** Takes a model out of service while the
+route stays registered: every inference request is answered at once, without reaching a backend,
+with `reject_all_status` (429 by default) and a JSON body
+`{"error":{"type":"route_unavailable","code":"reject_all","message":…,"route":…}}`.
+- Probes still pass: `GET /v1/models` and `/health` reach the backend as usual, so health checks
+  and any gateway in front keep seeing the route as up. A missing or bad API key is still a 401.
+- Options, all in the route conf or the ModelRoute's `nginx.values`:
+  - `reject_all` (default off);
+  - `reject_all_status` (400-599 except nginx's 444/499; anything else is logged and 429 is used);
+  - `reject_all_message` (the `error.message`);
+  - `reject_all_retry_after` (seconds for a `Retry-After` header; unset sends none).
+- Independent of the rate-limit master switch: `load_rate_limit: false` does not open a closed route.
+- Two layers, highest first: the runtime override `POST /<route>/_reject_all_toggle?on=1|0`
+  (127.0.0.1 only; no reload, survives one; `?reset=1` removes it, `?reset_counts=1` zeroes the
+  count), then the route option. As with the rate-limit override, it lives in one instance's
+  shared memory: send it to every openresty replica, and use the route option for anything longer
+  than an incident.
+- Counted in `/_reject_all_status`, which also shows the state and where it comes from
+  (`runtime`, `route` or `default`). Not counted in `/_429_status` or the exporter's
+  `openresty_rejected_total`: those mean load shedding, and a planned closure is not overload.
 
 **Body logging** captures full request and response bodies asynchronously over a
 cosocket (a length-prefixed binary frame; the request path never blocks on it) and

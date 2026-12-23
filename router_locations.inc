@@ -183,6 +183,18 @@
         allow 127.0.0.1; deny all;
         content_by_lua_block { _G.dbg_rate_limit_toggle(_G.__route_opts[ngx.var.route]) }
     }
+    # reject_all: refuse every inference request on this route (probes pass).
+    # GET  /_reject_all_status           -> on/off, its source, status/message, refused count (open)
+    # POST /_reject_all_toggle?on=1|0    -> runtime override, no reload, survives reload
+    #                                     (POST only -> 405 otherwise; 127.0.0.1 only)
+    #      /_reject_all_toggle?reset=1   -> drop the override; ?reset_counts=1 zeroes the count
+    location = /_reject_all_status {
+        content_by_lua_block { _G.dbg_reject_all_status(_G.__route_opts[ngx.var.route]) }
+    }
+    location = /_reject_all_toggle {
+        allow 127.0.0.1; deny all;
+        content_by_lua_block { _G.dbg_reject_all_toggle(_G.__route_opts[ngx.var.route]) }
+    }
     # GET /<route>/_429_status -> this route's 429 counters by reason; ?all=1 -> every route on this
     # openresty (by_route); ?reset=1 clears the same scope (127.0.0.1 only). The counters live in one
     # shared dict (reject_stat, key "<route>:<reason>"); dbg_429_status filters it by opts.route_name.
