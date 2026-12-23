@@ -259,6 +259,9 @@ local sep_cases = {
       '{"choices":[{"i":0},{}],"q":{"actual_usage":3}}' },                            -- only the placements
     { '{"response":{"s":"c","actual_usage":{"p":1}},"r2":{"actual_usage":1}}',
       '{"response":{"s":"c"},"r2":{"actual_usage":1}}' },
+    { '{"type":"message_start","message":{"id":"m","actual_usage":{"p":1},"usage":{"input_tokens":5}}}',
+      '{"type":"message_start","message":{"id":"m","usage":{"input_tokens":5}}}' },  -- Anthropic
+    { '{"message":{"content":[{"actual_usage":1}]}}', '{"message":{"content":[{"actual_usage":1}]}}' },
 }
 for _, c in ipairs(sep_cases) do
     assert(pp.strip_actual_usage_text(c[1], false) == c[2], c[1] .. " -> " .. pp.strip_actual_usage_text(c[1], false))

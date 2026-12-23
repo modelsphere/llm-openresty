@@ -55,7 +55,8 @@
 --   vllm_format        -- normalize vLLM's response quirks (includes dropping actual_usage)
 --   strip_actual_usage -- drop the actual_usage some sglang builds add, at every placement
 --                         they use: top level, inside each choice, and inside the "response"
---                         object of a Responses API stream event
+--                         object of a Responses API stream event; also inside the "message"
+--                         object of an Anthropic Messages message_start event
 
 local M = {}
 
@@ -480,6 +481,9 @@ M.register("vllm_format", json_rewrite_handler(vllm_rewrite_json))
 --   * the top level of the document                         (chat frames, non-stream replies)
 --   * each element of the top-level "choices" array         (the sglang finish frame)
 --   * the top-level "response" object                       (Responses API terminal events)
+--   * the top-level "message" object                        (Anthropic Messages message_start; no
+--                                                            engine we run puts it there today, this
+--                                                            keeps the field out if one starts to)
 --
 -- The scanner is streaming. It holds back only what it cannot decide yet: a separating comma and the
 -- following key (until the key is complete), and the member being dropped (until it ends, so a
@@ -507,7 +511,7 @@ end
 local function au_target(stack)
     local n = #stack
     if n == 1 then return true end
-    if n == 2 then return stack[2].key == "response" end
+    if n == 2 then return stack[2].key == "response" or stack[2].key == "message" end
     if n == 3 then return stack[2].key == "choices" and not stack[2].obj and stack[3].obj end
     return false
 end
