@@ -78,7 +78,7 @@ local in_text = 'data: {"choices":[{"delta":{"content":"\\"actual_usage\\" is a 
 assert(run("strip_actual_usage", "text/event-stream", { in_text }) == in_text)
 -- nested actual_usage is not the top-level field: left alone
 local nested = '{"choices":[],"usage":{"actual_usage":1}}'
-assert(pp.strip_actual_usage_json(nested) == nested)
+assert(pp.strip_actual_usage_text(nested, false) == nested)
 
 -- 4. Gates: non-2xx and other media types pass through untouched.
 assert(run("strip_actual_usage", "application/json", { body }, 500) == body)
@@ -94,9 +94,15 @@ assert(not v_out:find("actual_usage", 1, true) and not v_out:find("system_finger
 assert(v_out:find('"choices":[]', 1, true), "vllm_format turned choices into an object: " .. v_out)
 
 -- 6. Each route gets only the handler it names.
-assert(pp.resolve({ postprocess = "strip_actual_usage" }) == pp.handlers.strip_actual_usage)
-assert(pp.resolve({ postprocess = "vllm_format" }) == pp.handlers.vllm_format)
+-- resolve returns the ordered handler list; no route value and no global default = off.
+local saved_default = _G.POSTPROCESS_DEFAULT
+_G.POSTPROCESS_DEFAULT = nil
+local r1 = pp.resolve({ postprocess = "strip_actual_usage" })
+assert(#r1 == 1 and r1[1] == pp.handlers.strip_actual_usage)
+local r2 = pp.resolve({ postprocess = "vllm_format" })
+assert(#r2 == 1 and r2[1] == pp.handlers.vllm_format)
 assert(pp.resolve({}) == nil)
+_G.POSTPROCESS_DEFAULT = saved_default
 
 -- ---------------------------------------------------------------------------
 -- 7-10. THE PER-CHOICE PLACEMENT.
@@ -221,6 +227,108 @@ local ro = assert(cjson.decode((run("strip_actual_usage", "application/json", pi
 assert(ro.actual_usage == nil and ro.usage.input_tokens_details.cached_tokens == 2048)
 -- a "response" key that is not an object is left alone
 local r_scalar = '{"type":"x","response":"actual_usage"}'
-assert(pp.strip_actual_usage_json(r_scalar) == r_scalar)
+assert(pp.strip_actual_usage_text(r_scalar, false) == r_scalar)
+
+
+-- ---------------------------------------------------------------------------
+-- 13-17. TEXTUAL REMOVAL. strip_actual_usage is on by default, so it must not change anything but
+-- the member it removes: no re-encode (cjson keeps 16 significant digits, escapes "/", reorders keys),
+-- no buffering of non-stream JSON until eof, and no Content-Length change on media types it skips.
+
+-- 13. Every other byte is the engine's: big integers, 17-digit floats, "/" and key order survive.
+local faithful_in = '{"z":1,"id":"https://a/b","n":123456789012345678,"lp":-0.12345678901234567,'
+                 .. '"usage":{"prompt_tokens":5},"actual_usage":{"prompt_tokens":5,"x":[1,{"y":"}"}]},"a":0.1}'
+local faithful_out = '{"z":1,"id":"https://a/b","n":123456789012345678,"lp":-0.12345678901234567,'
+                  .. '"usage":{"prompt_tokens":5},"a":0.1}'
+assert(pp.strip_actual_usage_text(faithful_in, false) == faithful_out)
+for _, n in ipairs({ 1, 2, 7, #faithful_in }) do
+    local o = run("strip_actual_usage", "application/json", pieces_of(faithful_in, n))
+    assert(o == faithful_out, "json n=" .. n .. ": " .. o)
+    local so = run("strip_actual_usage", "text/event-stream", pieces_of("data: " .. faithful_in .. "\n\n", n))
+    assert(so == "data: " .. faithful_out .. "\n\n", "sse n=" .. n .. ": " .. so)
+end
+
+-- 14. Separators: first, middle, last, only member; whitespace kept as the engine wrote it.
+local sep_cases = {
+    { '{"actual_usage":{"a":1},"b":2}', '{"b":2}' },
+    { '{"a":1, "actual_usage":{"a":1}, "b":2}', '{"a":1, "b":2}' },
+    { '{"a":1 , "actual_usage" : [1,2] }', '{"a":1 }' },
+    { '{"actual_usage":null}', '{}' },
+    { '{ "a": "x,\\"actual_usage\\":1" }', '{ "a": "x,\\"actual_usage\\":1" }' },   -- inside a string
+    { '{"choices":[{"i":0,"actual_usage":{"p":1}},{"actual_usage":2}],"q":{"actual_usage":3}}',
+      '{"choices":[{"i":0},{}],"q":{"actual_usage":3}}' },                            -- only the placements
+    { '{"response":{"s":"c","actual_usage":{"p":1}},"r2":{"actual_usage":1}}',
+      '{"response":{"s":"c"},"r2":{"actual_usage":1}}' },
+    { '{"type":"message_start","message":{"id":"m","actual_usage":{"p":1},"usage":{"input_tokens":5}}}',
+      '{"type":"message_start","message":{"id":"m","usage":{"input_tokens":5}}}' },  -- Anthropic
+    { '{"message":{"content":[{"actual_usage":1}]}}', '{"message":{"content":[{"actual_usage":1}]}}' },
+}
+for _, c in ipairs(sep_cases) do
+    assert(pp.strip_actual_usage_text(c[1], false) == c[2], c[1] .. " -> " .. pp.strip_actual_usage_text(c[1], false))
+    for n = 1, #c[1] do                                     -- every split point, json and sse
+        local o = run("strip_actual_usage", "application/json", { c[1]:sub(1, n), c[1]:sub(n + 1) })
+        assert(o == c[2], "json split " .. n .. " of " .. c[1] .. ": " .. o)
+        local line = "data: " .. c[1] .. "\n"
+        local so = run("strip_actual_usage", "text/event-stream", { line:sub(1, n), line:sub(n + 1) })
+        assert(so == "data: " .. c[2] .. "\n", "sse split " .. n .. ": " .. so)
+    end
+end
+
+-- 15. Non-stream JSON streams: the reply goes out as it arrives, only a key-sized tail is held back.
+do
+    local ctx = {}
+    local previous_ngx = _G.ngx
+    _G.ngx = { ctx = ctx, status = 200, header = { content_type = "application/json", content_length = 9 },
+               arg = {}, ERR = "error", log = function() end }
+    local opts = { postprocess = "strip_actual_usage" }
+    _G.do_postprocess_header(opts)
+    local big = '{"choices":[{"message":{"content":"' .. string.rep("x", 100000) .. '"}}],'
+    ngx.arg[1], ngx.arg[2] = big, false
+    _G.do_postprocess_body(opts)
+    assert(#ngx.arg[1] == #big - 1, "non-stream JSON held back: emitted " .. #ngx.arg[1] .. " of " .. #big)
+    ngx.arg[1], ngx.arg[2] = '"actual_usage":{"p":1}}', true
+    _G.do_postprocess_body(opts)
+    assert(ngx.arg[1] == "}", ngx.arg[1])
+    _G.ngx = previous_ngx
+end
+
+-- 16. Media types the handler skips keep their Content-Length (the stage is switched off).
+local _, cl_plain = run("strip_actual_usage", "text/plain", { "hello" })
+assert(cl_plain == 999, "text/plain lost Content-Length")
+local _, cl_vllm = run("vllm_format", "image/png", { "x" })
+assert(cl_vllm == 999, "vllm_format dropped Content-Length on a type it skips")
+local _, cl_json = run("strip_actual_usage", "application/json", { "{}" })
+assert(cl_json == nil, "JSON may change length: Content-Length must go")
+
+-- 17. Randomised: documents with the member at the placements and elsewhere, every split point,
+--     compared with the expected text built by hand alongside.
+math.randomseed(42)
+local function rnd_val(d)
+    local r = math.random(1, d > 2 and 4 or 6)
+    if r == 1 then return tostring(math.random(-1e6, 1e6)) end
+    if r == 2 then return '"s,}{][\\"' .. math.random(1, 99) .. '"' end
+    if r == 3 then return "true" end
+    if r == 4 then return "-0.12345678901234567" end
+    if r == 5 then return "[" .. rnd_val(d + 1) .. "," .. rnd_val(d + 1) .. "]" end
+    return '{"k":' .. rnd_val(d + 1) .. ',"actual_usage":' .. rnd_val(d + 1) .. "}"   -- not a placement
+end
+for _ = 1, 300 do
+    local members_in, members_out = {}, {}
+    for m = 1, math.random(1, 5) do
+        local v = rnd_val(1)
+        members_in[#members_in + 1] = '"m' .. m .. '":' .. v
+        members_out[#members_out + 1] = '"m' .. m .. '":' .. v
+    end
+    local au = '"actual_usage":' .. rnd_val(1)
+    table.insert(members_in, math.random(1, #members_in + 1), au)
+    local doc_in, doc_out = "{" .. table.concat(members_in, ",") .. "}", "{" .. table.concat(members_out, ",") .. "}"
+    assert(pp.strip_actual_usage_text(doc_in, false) == doc_out, doc_in)
+    local cut = math.random(1, #doc_in)
+    assert(run("strip_actual_usage", "application/json", { doc_in:sub(1, cut), doc_in:sub(cut + 1) }) == doc_out)
+    local line = "data: " .. doc_in .. "\n\n"
+    local cut2 = math.random(1, #line)
+    assert(run("strip_actual_usage", "text/event-stream", { line:sub(1, cut2), line:sub(cut2 + 1) })
+           == "data: " .. doc_out .. "\n\n")
+end
 
 print("strip_actual_usage SSE and JSON rewrite: PASS")

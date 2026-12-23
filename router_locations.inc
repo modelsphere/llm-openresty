@@ -39,8 +39,8 @@
         # body-log: 累积 SSE 响应 chunk 到 ngx.ctx (无锁，仅 active 时执行)
         body_filter_by_lua_block {
             _G.bodylog_filter_chunk()
-            -- response post-processing (framework skeleton). No-op unless the route
-            -- sets opts.postprocess. Runs AFTER bodylog so bodylog still captures the
+            -- response post-processing: the route's opts.postprocess handlers, else
+            -- _G.POSTPROCESS_DEFAULT (session_base.conf). Runs AFTER bodylog so bodylog still captures the
             -- raw upstream body, while the client sees the post-processed one.
             _G.do_postprocess_body(_G.__route_opts[ngx.var.route])
         }
@@ -51,9 +51,9 @@
         # 值为 <ip:port>[/<GPU型号>]。开关关时不写，行为与删除前一致。
         header_filter_by_lua_block {
             _G.do_emit_peer_header(_G.__route_opts[ngx.var.route])
-            -- response post-processing (framework skeleton). Selects the per-route
-            -- handler once and lets it adjust response headers. No-op unless the
-            -- route sets opts.postprocess.
+            -- response post-processing: selects the route's handler chain once
+            -- (opts.postprocess, else _G.POSTPROCESS_DEFAULT) and lets each handler
+            -- adjust response headers. No-op when both are unset or "off".
             _G.do_postprocess_header(_G.__route_opts[ngx.var.route])
         }
         # peer 连接失败/超时/502/503 时自动重试下一个 fallback peer
