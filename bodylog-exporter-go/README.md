@@ -65,7 +65,7 @@ exist only in-cluster and degrade to `unknown` on bare metal.
 | `bodylog_total_tokens_total` | counter | — | Total tokens |
 | `bodylog_req_bytes_total` | counter | — | Request body bytes |
 | `bodylog_resp_bytes_total` | counter | — | Response body bytes |
-| `bodylog_finish_reason_total` | counter | `finish_reason` | Requests by stop reason |
+| `bodylog_finish_reason_total` | counter | `api`, `finish_reason` | Requests by stop reason. `api` is which generation API was used (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/completions`, `/generate`, or `other`) — not the request path, which carries the route prefix and is unbounded |
 | `bodylog_rt_seconds` | **histogram** (native-only) | `stream` | Total response time (seconds) |
 | `bodylog_ttft_seconds` | **histogram** (native-only) | **`prompt_bucket`** | Time to first token (seconds, **streaming only**) |
 | `bodylog_output_tok_per_second` | **histogram** (native-only) | **`prompt_bucket`** | **Per-request output token rate**, `completion_tokens/rt` (tok/s; **the denominator is the whole duration and includes prefill**; streaming and non-streaming alike, filtered to `ctok>=16` and `rt>=0.5s`) |
@@ -251,7 +251,21 @@ label.
   429 broken down by reason see `openresty_rejected_total`).
 - **`stream`**: `true` / `false` / `unknown` (when the request did not say).
 - **`finish_reason`**: the stop reason string (`stop`, `length`, `tool_calls`
-  and so on); empty is not counted.
+  and so on). A 200 whose record carries none is counted as `none`: it ended
+  without saying why. That is what a stream cut short looks like, but it is also
+  what an API with no stop-reason field of its own looks like, and what a client
+  that hung up mid-stream looks like -- split by `api` before reading it as a
+  fault, and corroborate an engine fault with a restart.
+- **`api`**: which generation API the request used, on
+  `bodylog_finish_reason_total`. One of `/v1/chat/completions`,
+  `/v1/responses`, `/v1/messages`, `/v1/completions`, `/generate`, or `other`.
+  It is NOT the request path: a route prefixes its own name and a query string
+  may follow, so the path is unbounded and would multiply every series it joins.
+  `other` covers anything else, including a non-POST request whose path happens
+  to end in a generation suffix -- so `api!="other"` reads as "a POST to a
+  generation endpoint". **An alert on `finish_reason="none"` should carry that
+  matcher**: the `none` bucket counts every 200 without a reason, so on a
+  deployment that logs health checks or discovery calls those are in it too.
 - **`prompt_bucket`**: the input-length band, on `bodylog_ttft_seconds` and
   `bodylog_output_tok_per_second` only. Values are in the table above;
   `prompt_tokens<=0` gives `unknown`.
