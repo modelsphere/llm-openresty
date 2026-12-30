@@ -62,7 +62,7 @@ type metrics struct {
 	totalTok               *prometheus.CounterVec
 	reqBytes               *prometheus.CounterVec
 	respBytes              *prometheus.CounterVec
-	finishReason           *prometheus.CounterVec // {backend,model,finish_reason}
+	finishReason           *prometheus.CounterVec // {backend,model,api,finish_reason}
 	rt                     *prometheus.HistogramVec
 	ttft                   *prometheus.HistogramVec
 	outTokPerSec           *prometheus.HistogramVec
@@ -162,7 +162,7 @@ func newMetrics(reg *prometheus.Registry) *metrics {
 		totalTok:        ctr("bodylog_total_tokens_total", "total token 累计", srbm),
 		reqBytes:        ctr("bodylog_req_bytes_total", "请求体字节累计", srbm),
 		respBytes:       ctr("bodylog_resp_bytes_total", "响应体字节累计", srbm),
-		finishReason:    ctr("bodylog_finish_reason_total", "按 finish_reason 计数", []string{"service", "route", "backend", "model", "finish_reason"}),
+		finishReason:    ctr("bodylog_finish_reason_total", "按 finish_reason 计数", []string{"service", "route", "backend", "model", "api", "finish_reason"}),
 		rt:              hist("bodylog_rt_seconds", "总响应时间(秒)", []string{"service", "route", "backend", "model", "stream"}),
 		// prompt_bucket:输入长度分档,用于“某 context 区间的 TTFT 分位数”。见 promptBucket()。
 		ttft: hist("bodylog_ttft_seconds", "首 token 时间/TTFT(秒,仅流式)", srbmp),
@@ -231,16 +231,30 @@ func generationRequest(d detailRecord) bool {
 	if d.Method != "POST" {
 		return false
 	}
-	u, err := url.ParseRequestURI(d.URI)
+	return apiLabel(d.URI) != apiOther
+}
+
+// generationAPIs: the request paths that carry a generation. A route prefixes its own name
+// (/<route>/v1/chat/completions), so these are matched as suffixes.
+var generationAPIs = []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/generate"}
+
+const apiOther = "other"
+
+// apiLabel: which generation API a request used, as a label value. Deliberately NOT the
+// request path: that carries the route prefix and any query string, so it is unbounded and
+// would multiply every series it is attached to. The answer is one of generationAPIs or
+// "other", six values in total.
+func apiLabel(uri string) string {
+	u, err := url.ParseRequestURI(uri)
 	if err != nil {
-		return false
+		return apiOther
 	}
-	for _, suffix := range []string{"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/generate"} {
+	for _, suffix := range generationAPIs {
 		if strings.HasSuffix(u.Path, suffix) {
-			return true
+			return suffix
 		}
 	}
-	return false
+	return apiOther
 }
 
 func (m *metrics) observe(d detailRecord) {
@@ -324,8 +338,9 @@ func (m *metrics) observe(d detailRecord) {
 	if d.RespBytes > 0 {
 		m.respBytes.WithLabelValues(service, route, backend, model).Add(float64(d.RespBytes))
 	}
+	api := apiLabel(d.URI)
 	if d.FinishReason != "" {
-		m.finishReason.WithLabelValues(service, route, backend, model, d.FinishReason).Inc()
+		m.finishReason.WithLabelValues(service, route, backend, model, api, d.FinishReason).Inc()
 	} else if d.Status == 200 {
 		// A 200 that never reported why it stopped is a response the client was
 		// handed as successful while it was in fact cut short -- the engine died
@@ -338,12 +353,24 @@ func (m *metrics) observe(d detailRecord) {
 		// in-flight streams ended in the same second with no finish_reason when
 		// the sglang frontend wedged. Over that whole day 689 of 120698
 		// responses (0.57%) ended this way, clustered into a handful of minutes
-		// that line up one-for-one with engine deaths -- so the bucket is a
-		// crash signature, not background noise.
+		// that line up one-for-one with engine deaths.
+		//
+		// A died-mid-stream engine is not the only way in. Measured on a production
+		// route on 2026-12-30, over a closed hour: 119 of 119 entries here were
+		// streams the CLIENT hung up on, with no engine restart in the window and
+		// the proxy logging "client prematurely closed connection" and no
+		// upstream-side close at all. 78 of them were cut at a client deadline
+		// around 900s while still streaming. So read this bucket as "ended without
+		// saying why", and reach for engine logs only once a restart corroborates
+		// it -- "crash signature" is one cause, not the meaning.
+		//
+		// The api label is what keeps that readable: an API with no finish_reason of
+		// its own lands every one of its healthy responses here, and before the label
+		// existed such traffic could not be told apart without re-reading raw records.
 		//
 		// Only 200s are counted: an error response legitimately has no
 		// finish_reason and is already visible through status.
-		m.finishReason.WithLabelValues(service, route, backend, model, "none").Inc()
+		m.finishReason.WithLabelValues(service, route, backend, model, api, "none").Inc()
 	}
 	if d.Rt > 0 {
 		m.rt.WithLabelValues(service, route, backend, model, sl).Observe(d.Rt)
