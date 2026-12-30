@@ -50,9 +50,13 @@ func labelNames(m *dto.Metric) []string {
 	return out
 }
 
-// A Responses API reply that completed and a chat completion that was cut short both land
-// in "none" when the record carries no finish_reason. They are not the same event, and the
-// api label is what separates them.
+// Two records that both carry no finish_reason are not the same event, and the api label is
+// what separates them. The exporter cannot know why the field is empty -- it files what the
+// listener handed it -- so it has to keep them apart by API instead of merging them. Both
+// cases exist: a listener older than bodylog/v0.1.21 stores no finish_reason for the
+// Responses API (f34b7d1 fixed that by reading response.status), and /v1/messages has none
+// to this day, its Anthropic stop_reason being stored under its own resp_meta key and never
+// copied across.
 func TestFinishReasonCarriesAPILabel(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := newMetrics(reg)

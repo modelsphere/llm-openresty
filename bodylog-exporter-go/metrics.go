@@ -227,11 +227,24 @@ func orDefault(s, def string) string {
 }
 
 // observe:把一条明细行累加进 Prometheus。0/空字段按"缺测"跳过,不污染分位/不造无谓 series。
-func generationRequest(d detailRecord) bool {
+// apiFor: which generation API this record used, as a label value, or apiOther when the
+// record is not a POST to one. Both questions asked of a record -- which API, and whether
+// it is a generation request at all -- go through here, so the two cannot disagree, and
+// the URI is parsed once per record rather than once per question.
+//
+// The method gate is what makes "other" mean something: a GET whose path happens to end in
+// a generation suffix (a probe, a misrouted discovery call) is "other" rather than being
+// filed under an API it did not use, so api != "other" reads as "a POST to a generation
+// endpoint".
+func apiFor(d detailRecord) string {
 	if d.Method != "POST" {
-		return false
+		return apiOther
 	}
-	return apiLabel(d.URI) != apiOther
+	return apiLabel(d.URI)
+}
+
+func generationRequest(d detailRecord) bool {
+	return apiFor(d) != apiOther
 }
 
 // generationAPIs: the request paths that carry a generation. A route prefixes its own name
@@ -278,6 +291,7 @@ func (m *metrics) observe(d detailRecord) {
 	}
 	sc := statusClass(d.Status)
 	sl := streamLabel(d.Stream)
+	api := apiFor(d)
 
 	m.requests.WithLabelValues(service, route, backend, model, reqModel, sc, sl).Inc()
 	// Stable service/backend labels establish a baseline before the first model/usage appears.
@@ -289,7 +303,7 @@ func (m *metrics) observe(d detailRecord) {
 	ttft := m.generationTTFT.WithLabelValues(service, route, backend)
 	overall := m.generationOverall.WithLabelValues(service, route, backend)
 	decode := m.generationDecode.WithLabelValues(service, route, backend)
-	if generationRequest(d) {
+	if api != apiOther {
 		generation.Inc()
 		if d.PromptTokens < 0 || d.CompletionTokens < 0 || d.CachedTokens < 0 ||
 			d.PromptTokens == 0 && d.CompletionTokens == 0 && d.TotalTokens == 0 && d.CachedTokens == 0 {
@@ -337,14 +351,6 @@ func (m *metrics) observe(d detailRecord) {
 	}
 	if d.RespBytes > 0 {
 		m.respBytes.WithLabelValues(service, route, backend, model).Add(float64(d.RespBytes))
-	}
-	// Gated on the method as generationRequest is, so the two agree on what counts as
-	// an API: a GET whose path happens to end in a generation suffix (a probe, a
-	// misrouted discovery call) is "other" here rather than being filed under an API it
-	// did not use. api != "other" therefore means "a POST to a generation endpoint".
-	api := apiOther
-	if d.Method == "POST" {
-		api = apiLabel(d.URI)
 	}
 	if d.FinishReason != "" {
 		m.finishReason.WithLabelValues(service, route, backend, model, api, d.FinishReason).Inc()
