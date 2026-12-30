@@ -81,6 +81,32 @@ func TestFinishReasonCarriesAPILabel(t *testing.T) {
 	}
 }
 
+// A request that is not a POST did not use a generation API, whatever its path ends in.
+// bodylog_generation_requests_total already excludes it; the api label must agree, or the
+// two metrics disagree about what "/v1/chat/completions" counts.
+func TestAPILabelRequiresPost(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := newMetrics(reg)
+	tl := &tailer{m: m}
+
+	rec := func(method string) string {
+		return `{"ts":"2026-12-30T04:00:00Z","ts_end":"2026-12-30T04:00:01Z","request_id":"r",` +
+			`"method":"` + method + `","uri":"/a-route/v1/chat/completions","stream":true,` +
+			`"status":200,"backend":"10.0.0.4:8050","model":"m","finish_reason":"",` +
+			`"frt":0.5,"lct":1.0,"rt":1.5}`
+	}
+	tl.handleLine([]byte(rec("GET") + "\n"))
+	tl.handleLine([]byte(rec("POST") + "\n"))
+
+	got := finishReasonByAPI(t, reg)
+	if got[apiOther+"/none"] != 1 {
+		t.Errorf("GET should be %q, got map %v", apiOther, got)
+	}
+	if got["/v1/chat/completions/none"] != 1 {
+		t.Errorf("POST should be /v1/chat/completions, got map %v", got)
+	}
+}
+
 // The label value must stay bounded: it is attached to a counter that already carries
 // service, route, backend and model, so an unbounded value multiplies all of them. A
 // request path is unbounded -- it carries the route prefix and any query string -- so the

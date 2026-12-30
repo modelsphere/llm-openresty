@@ -261,6 +261,11 @@ label.
   `/v1/responses`, `/v1/messages`, `/v1/completions`, `/generate`, or `other`.
   It is NOT the request path: a route prefixes its own name and a query string
   may follow, so the path is unbounded and would multiply every series it joins.
+  `other` covers anything else, including a non-POST request whose path happens
+  to end in a generation suffix -- so `api!="other"` reads as "a POST to a
+  generation endpoint". **An alert on `finish_reason="none"` should carry that
+  matcher**: the `none` bucket counts every 200 without a reason, so on a
+  deployment that logs health checks or discovery calls those are in it too.
 - **`prompt_bucket`**: the input-length band, on `bodylog_ttft_seconds` and
   `bodylog_output_tok_per_second` only. Values are in the table above;
   `prompt_tokens<=0` gives `unknown`.

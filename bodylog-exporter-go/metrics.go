@@ -338,7 +338,14 @@ func (m *metrics) observe(d detailRecord) {
 	if d.RespBytes > 0 {
 		m.respBytes.WithLabelValues(service, route, backend, model).Add(float64(d.RespBytes))
 	}
-	api := apiLabel(d.URI)
+	// Gated on the method as generationRequest is, so the two agree on what counts as
+	// an API: a GET whose path happens to end in a generation suffix (a probe, a
+	// misrouted discovery call) is "other" here rather than being filed under an API it
+	// did not use. api != "other" therefore means "a POST to a generation endpoint".
+	api := apiOther
+	if d.Method == "POST" {
+		api = apiLabel(d.URI)
+	}
 	if d.FinishReason != "" {
 		m.finishReason.WithLabelValues(service, route, backend, model, api, d.FinishReason).Inc()
 	} else if d.Status == 200 {
@@ -367,6 +374,12 @@ func (m *metrics) observe(d detailRecord) {
 		// The api label is what keeps that readable: an API with no finish_reason of
 		// its own lands every one of its healthy responses here, and before the label
 		// existed such traffic could not be told apart without re-reading raw records.
+		//
+		// Note this branch is NOT limited to generation endpoints: any 200 whose record
+		// carries no reason is counted, which on a deployment that bodylogs health checks
+		// or discovery calls means those land here too, under api="other". Narrowing it
+		// is a behaviour change and not this label's job; an alert should require
+		// api!="other" instead.
 		//
 		// Only 200s are counted: an error response legitimately has no
 		// finish_reason and is already visible through status.
